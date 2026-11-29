@@ -100,6 +100,13 @@ const POSTCODE_AREAS = [
   { code: 'PO1-PO6', label: 'PO1–PO6 — Portsmouth / Cosham / Hilsea Test Centre', driveMinutesFromBase: 30 },
 ];
 
+const DVSA_TEST_CENTRES = [
+  { id: 'chichester', name: 'Chichester Driving Test Centre (PO19)', area: 'PO19' },
+  { id: 'portsmouth', name: 'Portsmouth Driving Test Centre — Hilsea (PO1–PO6)', area: 'PO1-PO6' },
+  { id: 'worthing', name: 'Worthing / Lancing Driving Test Centre (BN17)', area: 'BN17' },
+  { id: 'burgess_hill', name: 'Burgess Hill Driving Test Centre (BN18)', area: 'BN18' },
+];
+
 const estimateTravelMinutes = (areaA, areaB) => {
   if (!areaA || !areaB || areaA === areaB) return 10;
   const infoA = POSTCODE_AREAS.find((p) => p.code === areaA);
@@ -1117,7 +1124,11 @@ export default function App() {
       syllabusProgress: {},
       instructorNotes: '',
       theoryTestPassedDate: '',
+      theoryTestPassed: false,
       drivingTestScheduledDate: '',
+      drivingTestTime: '',
+      drivingTestCentre: '',
+      drivingTestPassed: false,
       licenceNumber: '',
       licenceExpiryDate: '',
       licenceCheckCode: '',
@@ -1430,19 +1441,222 @@ export default function App() {
     showToast('Pupil details saved.');
   };
 
-  const handleSendMessage = async (recipientId, text) => {
-    if (!text.trim() || !currentUser) return;
-    const newMsg = {
-      senderId: currentUser.id,
-      senderName: currentUser.name,
-      recipientId,
-      text: text.trim(),
-      createdAt: new Date().toISOString(),
+  // Pupil Self-Service Theory & Driving Test Submission + Diary Cross-Reference
+  const handlePupilSubmitTestDates = async ({
+    theoryTestDate,
+    theoryTestPassed,
+    drivingTestDate,
+    drivingTestTime,
+    drivingTestCentre,
+    drivingTestPassed,
+    triggerTestBookingCheck,
+  }) => {
+    if (!currentUser) return;
+
+    const updates = {
+      theoryTestPassedDate: normalizeDateStr(theoryTestDate),
+      theoryTestPassed: Boolean(theoryTestPassed),
+      drivingTestScheduledDate: normalizeDateStr(drivingTestDate),
+      drivingTestTime: drivingTestTime || '',
+      drivingTestCentre: drivingTestCentre || '',
+      drivingTestPassed: Boolean(drivingTestPassed),
     };
+
     if (hasRealFirebaseConfig && dbInstance) {
-      await addDoc(collection(dbInstance, 'messages'), newMsg);
+      await updateDoc(doc(dbInstance, 'accounts', currentUser.id), updates);
     } else {
-      setMessages((prev) => [...prev, { id: `msg-${Date.now()}`, ...newMsg }]);
+      setAccounts((prev) =>
+        prev.map((a) => (a.id === currentUser.id ? { ...a, ...updates } : a))
+      );
+    }
+
+    if (!triggerTestBookingCheck || !updates.drivingTestScheduledDate || !updates.drivingTestTime) {
+      showToast('Test details saved and synced with your instructor.');
+      return;
+    }
+
+    const instructor = accounts.find((a) => a.role === 'instructor');
+    const centreObj =
+      DVSA_TEST_CENTRES.find((c) => c.name === updates.drivingTestCentre || c.id === updates.drivingTestCentre) ||
+      DVSA_TEST_CENTRES[0];
+
+    const testStartMin = timeToMinutes(updates.drivingTestTime);
+    // 1 hour before test, rounded to nearest 30-minute slot
+    const rawPickupMin = Math.max(0, testStartMin - 60);
+    const roundedPickupMin = Math.round(rawPickupMin / 30) * 30;
+    const pickupStartTime = minutesToTime(roundedPickupMin);
+
+    // 1 hour for the test + travel time from test centre back to pupil's home postcode area
+    const testEndMin = testStartMin + 60;
+    const returnDriveMins = estimateTravelMinutes(
+      centreObj.area,
+      currentUser.postcodeArea || 'PO19'
+    );
+    const totalEndMin = testEndMin + returnDriveMins;
+    const rawDurationMins = Math.max(120, totalEndMin - roundedPickupMin);
+    const roundedDurationMins = Math.ceil(rawDurationMins / 30) * 30;
+
+    // Cross-reference instructor diary & availability (including 06:00-21:00 test window)
+    const testDiarySlots = computeSlotAvailability({
+      date: updates.drivingTestScheduledDate,
+      durationMinutes: roundedDurationMins,
+      pickupArea: currentUser.postcodeArea || 'PO19',
+      dropoffArea: currentUser.postcodeArea || 'PO19',
+      lessons,
+      unavailability,
+      rotaEvents,
+      settings: {
+        ...schoolSettings,
+        workStart: '06:00',
+        workEnd: '20:30',
+      },
+    });
+
+    const matchingSlot = testDiarySlots.find((s) => s.startTime === pickupStartTime);
+    const isSlotAvailable = Boolean(matchingSlot?.available);
+
+    const formattedDate = formatDisplayDate(updates.drivingTestScheduledDate);
+
+    if (isSlotAvailable) {
+      const testLesson = {
+        pupilId: currentUser.id,
+        pupilName: currentUser.name,
+        pupilPhone: currentUser.phone || '',
+        date: updates.drivingTestScheduledDate,
+        startTime: pickupStartTime,
+        durationMinutes: roundedDurationMins,
+        pickupArea: currentUser.postcodeArea || 'PO19',
+        pickupLocation: currentUser.homeAddress || currentUser.postcodeArea || 'Home Address',
+        dropoffArea: currentUser.postcodeArea || 'PO19',
+        dropoffLocation: `${centreObj.name} → Return to ${
+          currentUser.homeAddress || currentUser.postcodeArea || 'Home'
+        }`,
+        focusTopic: `Practical Driving Test at ${centreObj.name} (${updates.drivingTestTime} test)`,
+        bookingType: 'driving_test',
+        status: 'pending',
+        delivered: false,
+        pupilConfirmed24h: false,
+        reminderSent: false,
+        createdAt: new Date().toISOString(),
+      };
+
+      if (hasRealFirebaseConfig && dbInstance) {
+        await addDoc(collection(dbInstance, 'lessons'), testLesson);
+      } else {
+        setLessons((prev) => [
+          ...prev,
+          { id: `test-lesson-${Date.now()}`, ...testLesson },
+        ]);
+      }
+
+      if (instructor) {
+        await handleSendMessage(
+          instructor.id,
+          `Practical Driving Test Booked by ${currentUser.name}:\n• Test Date: ${formattedDate}\n• Test Time: ${updates.drivingTestTime}\n• Test Centre: ${centreObj.name}\n• Provisional Test Slot Held (Pending Your Approval): ${pickupStartTime} – ${minutesToTime(
+            roundedPickupMin + roundedDurationMins
+          )} (${(roundedDurationMins / 60).toFixed(1)} hrs incl. 1h pre-test warm-up, 1h test & ${returnDriveMins}m return travel).`
+        );
+      }
+
+      showToast(
+        `Test date saved! A provisional ${pickupStartTime} test slot has been sent to Mark for approval.`
+      );
+    } else {
+      if (instructor) {
+        await handleSendMessage(
+          instructor.id,
+          `Practical Driving Test Booked by ${currentUser.name} (Diary Conflict):\n• Test Date: ${formattedDate}\n• Test Time: ${updates.drivingTestTime}\n• Test Centre: ${centreObj.name}\n• Note: The ${pickupStartTime} window clashed with your current diary, so the pupil has been notified that you will look into it and be in touch.`
+        );
+      }
+
+      const conflictMessage = {
+        senderId: instructor?.id || 'system',
+        senderName: instructor?.name || SCHOOL_NAME,
+        recipientId: currentUser.id,
+        text: `Hi ${currentUser.name}, we received your Practical Driving Test booking for ${formattedDate} at ${updates.drivingTestTime} (${centreObj.name}). That time currently overlaps with another commitment in Mark's diary, so Mark will look into rearranging his schedule and will be in touch with you shortly.`,
+        createdAt: new Date().toISOString(),
+      };
+
+      if (hasRealFirebaseConfig && dbInstance) {
+        await addDoc(collection(dbInstance, 'messages'), conflictMessage);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          { id: `msg-test-${Date.now()}`, ...conflictMessage },
+        ]);
+      }
+
+      showToast(
+        'Test saved! Slot overlapped with the diary — a message has been sent to you and Mark.'
+      );
+    }
+  };
+
+  // Instructor Approves or Declines a Pending Practical Driving Test Booking
+  const handleDecidePendingTestLesson = async (lessonId, decision) => {
+    const lesson = lessons.find((l) => l.id === lessonId);
+    if (!lesson) return;
+    const pupil = accounts.find((a) => a.id === lesson.pupilId);
+
+    if (decision === 'approved') {
+      const lessonHours = Number(((Number(lesson.durationMinutes) || 120) / 60).toFixed(2));
+      if (hasRealFirebaseConfig && dbInstance) {
+        await updateDoc(doc(dbInstance, 'lessons', lessonId), { status: 'confirmed' });
+        if (pupil) {
+          await updateDoc(doc(dbInstance, 'accounts', pupil.id), {
+            hoursBooked: Number(((Number(pupil.hoursBooked) || 0) + lessonHours).toFixed(2)),
+          });
+        }
+      } else {
+        setLessons((prev) =>
+          prev.map((l) => (l.id === lessonId ? { ...l, status: 'confirmed' } : l))
+        );
+        if (pupil) {
+          setAccounts((prev) =>
+            prev.map((a) =>
+              a.id === pupil.id
+                ? {
+                    ...a,
+                    hoursBooked: Number(((Number(a.hoursBooked) || 0) + lessonHours).toFixed(2)),
+                  }
+                : a
+            )
+          );
+        }
+      }
+
+      if (pupil) {
+        await handleSendMessage(
+          pupil.id,
+          `Good news ${pupil.name}! Mark has approved your Practical Driving Test booking on ${formatDisplayDate(
+            lesson.date
+          )} (pick-up at ${lesson.startTime}).`
+        );
+      }
+      showToast('Practical Driving Test booking approved and confirmed!');
+    } else {
+      if (hasRealFirebaseConfig && dbInstance) {
+        await updateDoc(doc(dbInstance, 'lessons', lessonId), {
+          status: 'cancelled',
+          cancelledBy: 'instructor',
+        });
+      } else {
+        setLessons((prev) =>
+          prev.map((l) =>
+            l.id === lessonId ? { ...l, status: 'cancelled', cancelledBy: 'instructor' } : l
+          )
+        );
+      }
+
+      if (pupil) {
+        await handleSendMessage(
+          pupil.id,
+          `Hi ${pupil.name}, Mark is unable to cover the Practical Driving Test slot on ${formatDisplayDate(
+            lesson.date
+          )} at ${lesson.startTime} and will message you shortly to discuss alternative test dates.`
+        );
+      }
+      showToast('Pending test booking declined and pupil notified.');
     }
   };
 
@@ -1664,6 +1878,7 @@ export default function App() {
             accounts={accounts}
             onMarkDelivered={handleMarkLessonDelivered}
             onCancelLesson={(id) => handleCancelLesson(id, 'instructor')}
+            onDecidePendingTestLesson={handleDecidePendingTestLesson}
           />
         )}
 
@@ -1720,6 +1935,7 @@ export default function App() {
             onUpdateTopicStatus={handleUpdateTopicStatus}
             onUpdateInstructorNotes={handleUpdateInstructorNotes}
             onUpdatePupilTestDates={handleUpdatePupilTestDates}
+            onPupilSubmitTestDates={handlePupilSubmitTestDates}
           />
         )}
 
@@ -2056,8 +2272,20 @@ function AuthScreen({ firebaseReady, hasRealFirebase, onLogin, onRegister }) {
 // ---------------------------------------------------------------------------
 // 8. INSTRUCTOR HOME DASHBOARD
 // ---------------------------------------------------------------------------
-function InstructorDashboardView({ lessons, accounts, onMarkDelivered, onCancelLesson }) {
+function InstructorDashboardView({
+  lessons,
+  accounts,
+  onMarkDelivered,
+  onCancelLesson,
+  onDecidePendingTestLesson,
+}) {
   const [lessonNotesDraft, setLessonNotesDraft] = useState({});
+
+  const pendingTestLessons = useMemo(() => {
+    return lessons
+      .filter((l) => l.status === 'pending')
+      .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`));
+  }, [lessons]);
 
   const upcomingConfirmed = useMemo(() => {
     return lessons
@@ -2095,6 +2323,60 @@ function InstructorDashboardView({ lessons, accounts, onMarkDelivered, onCancelL
           </p>
         </div>
       </div>
+
+      {/* Pending Practical Driving Test Approvals */}
+      {pendingTestLessons.length > 0 && (
+        <div className="bg-amber-50 rounded-2xl border border-amber-300 p-6 shadow-sm space-y-3">
+          <div>
+            <span className="text-xs font-extrabold uppercase tracking-wider text-amber-800">
+              Action Required • Practical Driving Test Booking
+            </span>
+            <h2 className="text-lg font-bold text-slate-900 mt-0.5">
+              Driving Test Slots Awaiting Your Approval ({pendingTestLessons.length})
+            </h2>
+          </div>
+
+          <div className="space-y-3">
+            {pendingTestLessons.map((l) => (
+              <div
+                key={l.id}
+                className="p-4 rounded-xl bg-white border border-amber-200 flex flex-col md:flex-row md:items-center md:justify-between gap-3"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-slate-900">{l.pupilName}</span>
+                    <span className="text-xs px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold">
+                      {formatDisplayDate(l.date)} • Pick-up {l.startTime} ({l.durationMinutes}{' '}
+                      mins total)
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-700 font-medium">{l.focusTopic}</p>
+                  <p className="text-xs text-slate-500">
+                    Route: {l.pickupLocation} → {l.dropoffLocation}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onDecidePendingTestLesson(l.id, 'approved')}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm"
+                  >
+                    ✓ Approve Test Slot
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDecidePendingTestLesson(l.id, 'declined')}
+                    className="px-3.5 py-2 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-600 text-xs font-bold"
+                  >
+                    Decline
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
         <div className="flex items-center justify-between mb-4">
@@ -2197,2482 +2479,7 @@ function InstructorDashboardView({ lessons, accounts, onMarkDelivered, onCancelL
 }
 
 // ---------------------------------------------------------------------------
-// 9. PUPIL DIARY & LESSON COSTS VIEW
-// ---------------------------------------------------------------------------
-function PupilLessonDiaryAndCostsView({ currentUser, lessons, settings }) {
-  const [subTab, setSubTab] = useState('booked'); // 'booked' | 'previous' | 'cancelled'
-
-  const pupilLessons = useMemo(
-    () => lessons.filter((l) => l.pupilId === currentUser.id),
-    [lessons, currentUser.id]
-  );
-
-  const bookedLessons = useMemo(
-    () =>
-      pupilLessons
-        .filter((l) => l.status === 'confirmed' && !l.delivered)
-        .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`)),
-    [pupilLessons]
-  );
-
-  const previousLessons = useMemo(
-    () =>
-      pupilLessons
-        .filter((l) => l.status === 'completed' || l.delivered)
-        .sort((a, b) => `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`)),
-    [pupilLessons]
-  );
-
-  const cancelledLessons = useMemo(
-    () =>
-      pupilLessons
-        .filter((l) => l.status === 'cancelled')
-        .sort((a, b) => `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`)),
-    [pupilLessons]
-  );
-
-  const hoursCompleted = useMemo(() => {
-    const fromLessons = previousLessons.reduce(
-      (sum, l) => sum + (Number(l.durationMinutes) || 60) / 60,
-      0
-    );
-    const stored = Number(currentUser.hoursDelivered);
-    return Number((Number.isFinite(stored) && stored > 0 ? stored : fromLessons).toFixed(2));
-  }, [previousLessons, currentUser.hoursDelivered]);
-
-  const hoursBooked = useMemo(() => {
-    const fromLessons = bookedLessons.reduce(
-      (sum, l) => sum + (Number(l.durationMinutes) || 60) / 60,
-      0
-    );
-    const stored = Number(currentUser.hoursBooked);
-    return Number((Number.isFinite(stored) && stored >= 0 ? stored : fromLessons).toFixed(2));
-  }, [bookedLessons, currentUser.hoursBooked]);
-
-  const spentOnCompletedCost = useMemo(() => {
-    if (previousLessons.length > 0) {
-      return previousLessons.reduce(
-        (sum, l) => sum + calculateLessonRate(l.durationMinutes, settings, currentUser),
-        0
-      );
-    }
-    return hoursCompleted * (Number(getEffectiveRatesForPupil(currentUser, settings).price1hr) || 38);
-  }, [previousLessons, hoursCompleted, settings, currentUser]);
-
-  const upcomingBookedCost = useMemo(() => {
-    if (bookedLessons.length > 0) {
-      return bookedLessons.reduce(
-        (sum, l) => sum + calculateLessonRate(l.durationMinutes, settings, currentUser),
-        0
-      );
-    }
-    return hoursBooked * (Number(getEffectiveRatesForPupil(currentUser, settings).price1hr) || 38);
-  }, [bookedLessons, hoursBooked, settings, currentUser]);
-
-  const effectiveRates = useMemo(
-    () => getEffectiveRatesForPupil(currentUser, settings),
-    [currentUser, settings]
-  );
-
-  return (
-    <div className="space-y-6">
-      {/* Hours & Lesson Cost Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
-            Hours Completed
-          </p>
-          <p className="text-2xl sm:text-3xl font-extrabold text-emerald-600 mt-1">
-            {hoursCompleted} hrs
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1">Confirmed delivered</p>
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <p className="text-xs font-bold uppercase tracking-wider text-slate-400">Hours Booked</p>
-          <p className="text-2xl sm:text-3xl font-extrabold text-sky-600 mt-1">
-            {hoursBooked} hrs
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1">Upcoming schedule</p>
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
-            Completed Cost
-          </p>
-          <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1">
-            £{spentOnCompletedCost.toFixed(2)}
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1">Total spent to date</p>
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
-            Upcoming Cost
-          </p>
-          <p className="text-2xl sm:text-3xl font-extrabold text-amber-600 mt-1">
-            £{upcomingBookedCost.toFixed(2)}
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1">Booked lessons estimate</p>
-        </div>
-      </div>
-
-      {/* Current Instructor Lesson Rates Banner */}
-      <div className="bg-slate-900 text-white rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-        <span className="font-bold uppercase tracking-wider text-amber-400">
-          {effectiveRates.hasCustomRates ? 'Your Agreed Lesson Rates:' : 'Lesson Rates:'}
-        </span>
-        <div className="flex flex-wrap gap-4 font-semibold">
-          <span>1 hr: £{effectiveRates.price1hr.toFixed(2)}</span>
-          <span>1.5 hrs: £{effectiveRates.price1_5hr.toFixed(2)}</span>
-          <span>2 hrs: £{effectiveRates.price2hr.toFixed(2)}</span>
-          <span className="text-emerald-300">
-            10-Lesson Block: £{effectiveRates.priceBlock10.toFixed(2)}
-          </span>
-        </div>
-      </div>
-
-      {/* Segmented Toggle Buttons: Lessons Booked / Previous Lessons / Cancelled Lessons */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
-        <div className="grid grid-cols-3 p-1 rounded-2xl bg-slate-100 border border-slate-200">
-          <button
-            type="button"
-            onClick={() => setSubTab('booked')}
-            className={`py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-              subTab === 'booked'
-                ? 'bg-slate-900 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Lessons Booked ({bookedLessons.length})
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSubTab('previous')}
-            className={`py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-              subTab === 'previous'
-                ? 'bg-emerald-600 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Previous Lessons ({previousLessons.length})
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSubTab('cancelled')}
-            className={`py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-              subTab === 'cancelled'
-                ? 'bg-red-600 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Cancelled Lessons ({cancelledLessons.length})
-          </button>
-        </div>
-
-        {/* 1. LESSONS BOOKED */}
-        {subTab === 'booked' && (
-          <div className="space-y-3">
-            {bookedLessons.length === 0 ? (
-              <p className="text-sm text-slate-500 text-center py-6">
-                No upcoming lessons booked right now. Head to the <strong>Lessons</strong> tab to
-                book your next session.
-              </p>
-            ) : (
-              bookedLessons.map((l) => {
-                const rate = calculateLessonRate(l.durationMinutes, settings, currentUser);
-                return (
-                  <div
-                    key={l.id}
-                    className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-                  >
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-slate-900 text-sm">
-                          {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                        </span>
-                        <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
-                          Est. £{rate.toFixed(2)}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-600 mt-1">
-                        <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
-                        <strong>Drop-off:</strong>{' '}
-                        {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                      </p>
-                      <p className="text-xs text-slate-500 mt-0.5">Focus: {l.focusTopic}</p>
-                    </div>
-
-                    <a
-                      href={buildGoogleCalendarUrl(l)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-bold self-start sm:self-center"
-                    >
-                      + Google Calendar
-                    </a>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {/* 2. PREVIOUS LESSONS (WITH INSTRUCTOR LESSON NOTES) */}
-        {subTab === 'previous' && (
-          <div className="space-y-3">
-            {previousLessons.length === 0 ? (
-              <p className="text-sm text-slate-500 text-center py-6">
-                No completed lessons yet. Once your instructor confirms a lesson has taken place,
-                it will appear here with any lesson feedback notes.
-              </p>
-            ) : (
-              previousLessons.map((l) => {
-                const rate = calculateLessonRate(l.durationMinutes, settings, currentUser);
-                return (
-                  <div
-                    key={l.id}
-                    className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/40 space-y-2.5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="font-bold text-slate-900 text-sm">
-                          {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                        </span>
-                        <p className="text-xs text-slate-600 mt-0.5">
-                          Pick-up: {l.pickupLocation || l.pickupArea} • Drop-off:{' '}
-                          {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-extrabold text-emerald-700">
-                          ✓ Delivered
-                        </span>
-                        <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-white border border-slate-200 text-slate-800">
-                          £{rate.toFixed(2)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="p-3 rounded-xl bg-white border border-slate-200">
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                        Instructor Notes for This Lesson
-                      </p>
-                      <p className="text-xs text-slate-700 mt-1">
-                        {l.instructorLessonNote ||
-                          `Practised: ${l.focusTopic || 'General Driving Skills'}.`}
-                      </p>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {/* 3. CANCELLED LESSONS */}
-        {subTab === 'cancelled' && (
-          <div className="space-y-3">
-            {cancelledLessons.length === 0 ? (
-              <p className="text-sm text-slate-500 text-center py-6">No cancelled lessons.</p>
-            ) : (
-              cancelledLessons.map((l) => (
-                <div
-                  key={l.id}
-                  className="p-4 rounded-xl border border-red-200 bg-red-50/50 flex items-center justify-between gap-3"
-                >
-                  <div>
-                    <p className="font-bold text-slate-900 text-sm">
-                      {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                    </p>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      Pick-up: {l.pickupLocation || l.pickupArea} • Focus: {l.focusTopic}
-                    </p>
-                  </div>
-                  <span className="text-xs font-extrabold text-red-600">Cancelled</span>
-                </div>
-              ))
-            )}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 10. PUPIL LESSONS & BOOKING DASHBOARD (REPEAT, 10-BLOCK & RESCHEDULE)
-// ---------------------------------------------------------------------------
-function PupilDashboardView({
-  currentUser,
-  lessons,
-  unavailability,
-  rotaEvents,
-  settings,
-  onCreateBookingRequest,
-  onRescheduleLesson,
-  onCancelLesson,
-  onConfirm24hAttendance,
-  onGoToSettings,
-}) {
-  const [bookingMode, setBookingMode] = useState('single'); // 'single' | 'block10'
-  const [selectedDate, setSelectedDate] = useState(getTodayDateStr());
-  const [durationMinutes, setDurationMinutes] = useState(60);
-  const [selectedTime, setSelectedTime] = useState('');
-  const [repeatIntervalWeeks, setRepeatIntervalWeeks] = useState(0); // 0 = one-off, 1, 2, 3, 4
-  const [repeatCount, setRepeatCount] = useState(4);
-  const [focusTopic, setFocusTopic] = useState('Junctions, Roundabouts & Road Positioning');
-
-  const [blockStartDate, setBlockStartDate] = useState(getTodayDateStr());
-  const [blockDaysOfWeek, setBlockDaysOfWeek] = useState([6]);
-  const [blockDefaultTime, setBlockDefaultTime] = useState('10:00');
-  const [blockDurationMinutes, setBlockDurationMinutes] = useState(60);
-  const [blockScheduleRows, setBlockScheduleRows] = useState([]);
-
-  const [actionModalLesson, setActionModalLesson] = useState(null);
-  const [actionModalStep, setActionModalStep] = useState('choice'); // 'choice' | 'reschedule'
-  const [rescheduleDate, setRescheduleDate] = useState(getTodayDateStr());
-  const [rescheduleTime, setRescheduleTime] = useState('');
-
-  const locationOptions = useMemo(() => {
-    const opts = [];
-    if (currentUser.homeAddress && currentUser.homeAddress.trim()) {
-      opts.push({
-        id: 'home',
-        label: `Home: ${currentUser.homeAddress.trim()}`,
-        value: currentUser.homeAddress.trim(),
-        area: currentUser.postcodeArea || 'PO19',
-      });
-    }
-    if (Array.isArray(currentUser.savedLocations)) {
-      currentUser.savedLocations.forEach((loc, idx) => {
-        const display = loc.label ? `${loc.label}: ${loc.address}` : loc.address;
-        opts.push({
-          id: loc.id || `saved-${idx}`,
-          label: display,
-          value: display,
-          area: loc.postcodeArea || currentUser.postcodeArea || 'PO19',
-        });
-      });
-    }
-    POSTCODE_AREAS.forEach((p) => {
-      opts.push({
-        id: `area-${p.code}`,
-        label: `Area: ${p.label}`,
-        value: p.label,
-        area: p.code,
-      });
-    });
-    return opts;
-  }, [currentUser]);
-
-  const [pickupChoiceId, setPickupChoiceId] = useState(locationOptions[0]?.id || 'area-PO19');
-  const [dropoffChoiceId, setDropoffChoiceId] = useState(locationOptions[0]?.id || 'area-PO19');
-
-  useEffect(() => {
-    if (locationOptions.length > 0 && !locationOptions.some((o) => o.id === pickupChoiceId)) {
-      setPickupChoiceId(locationOptions[0].id);
-    }
-    if (locationOptions.length > 0 && !locationOptions.some((o) => o.id === dropoffChoiceId)) {
-      setDropoffChoiceId(locationOptions[0].id);
-    }
-  }, [locationOptions, pickupChoiceId, dropoffChoiceId]);
-
-  const pickupOption =
-    locationOptions.find((o) => o.id === pickupChoiceId) || locationOptions[0];
-  const dropoffOption =
-    locationOptions.find((o) => o.id === dropoffChoiceId) || locationOptions[0];
-
-  const computedSlots = useMemo(
-    () =>
-      computeSlotAvailability({
-        date: selectedDate,
-        durationMinutes,
-        pickupArea: pickupOption?.area || 'PO19',
-        dropoffArea: dropoffOption?.area || 'PO19',
-        lessons,
-        unavailability,
-        rotaEvents,
-        settings,
-      }),
-    [
-      selectedDate,
-      durationMinutes,
-      pickupOption,
-      dropoffOption,
-      lessons,
-      unavailability,
-      rotaEvents,
-      settings,
-    ]
-  );
-
-  const recurringPreview = useMemo(() => {
-    if (!selectedDate || !selectedTime) return [];
-    const total = repeatIntervalWeeks > 0 ? Math.max(2, Math.min(12, repeatCount)) : 1;
-    const [sy, sm, sd] = normalizeDateStr(selectedDate).split('-').map(Number);
-    const items = [];
-    for (let i = 0; i < total; i++) {
-      const dt = new Date(sy, sm - 1, sd + i * repeatIntervalWeeks * 7);
-      const dStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
-        dt.getDate()
-      ).padStart(2, '0')}`;
-      const daySlots = computeSlotAvailability({
-        date: dStr,
-        durationMinutes,
-        pickupArea: pickupOption?.area || 'PO19',
-        dropoffArea: dropoffOption?.area || 'PO19',
-        lessons,
-        unavailability,
-        rotaEvents,
-        settings,
-      });
-      const match = daySlots.find((s) => s.startTime === selectedTime);
-      items.push({
-        date: dStr,
-        startTime: selectedTime,
-        available: Boolean(match?.available),
-        reason: match?.conflictReason || 'Unavailable',
-      });
-    }
-    return items;
-  }, [
-    selectedDate,
-    selectedTime,
-    repeatIntervalWeeks,
-    repeatCount,
-    durationMinutes,
-    pickupOption,
-    dropoffOption,
-    lessons,
-    unavailability,
-    rotaEvents,
-    settings,
-  ]);
-
-  useEffect(() => {
-    const startNorm = normalizeDateStr(blockStartDate) || getTodayDateStr();
-    const [sy, sm, sd] = startNorm.split('-').map(Number);
-    const preferredDays =
-      blockDaysOfWeek.length > 0 ? blockDaysOfWeek : [new Date(sy, sm - 1, sd).getDay()];
-    const generated = [];
-    let cursor = new Date(sy, sm - 1, sd);
-    let guard = 0;
-    while (generated.length < 10 && guard < 180) {
-      if (preferredDays.includes(cursor.getDay())) {
-        const dStr = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(
-          2,
-          '0'
-        )}-${String(cursor.getDate()).padStart(2, '0')}`;
-        generated.push({
-          index: generated.length + 1,
-          date: dStr,
-          startTime: blockDefaultTime,
-        });
-      }
-      cursor.setDate(cursor.getDate() + 1);
-      guard++;
-    }
-    setBlockScheduleRows(generated);
-  }, [blockStartDate, blockDaysOfWeek, blockDefaultTime]);
-
-  const evaluatedBlockRows = useMemo(() => {
-    return blockScheduleRows.map((row, idx) => {
-      const priorBlockLessons = blockScheduleRows.slice(0, idx).map((prevRow, pIdx) => ({
-        id: `temp-block-${pIdx}`,
-        date: prevRow.date,
-        startTime: prevRow.startTime,
-        durationMinutes: blockDurationMinutes,
-        pickupArea: pickupOption?.area || 'PO19',
-        dropoffArea: dropoffOption?.area || 'PO19',
-        status: 'confirmed',
-      }));
-
-      const daySlots = computeSlotAvailability({
-        date: row.date,
-        durationMinutes: blockDurationMinutes,
-        pickupArea: pickupOption?.area || 'PO19',
-        dropoffArea: dropoffOption?.area || 'PO19',
-        lessons: [...lessons, ...priorBlockLessons],
-        unavailability,
-        rotaEvents,
-        settings,
-      });
-
-      const availableSlots = daySlots.filter((s) => s.available);
-      const chosenSlot = daySlots.find((s) => s.startTime === row.startTime);
-
-      return {
-        ...row,
-        availableSlots,
-        isAvailable: Boolean(chosenSlot?.available),
-        conflictReason: chosenSlot?.conflictReason || 'Unavailable',
-      };
-    });
-  }, [
-    blockScheduleRows,
-    blockDurationMinutes,
-    pickupOption,
-    dropoffOption,
-    lessons,
-    unavailability,
-    rotaEvents,
-    settings,
-  ]);
-
-  const rescheduleComputedSlots = useMemo(() => {
-    if (!actionModalLesson) return [];
-    const otherLessons = lessons.filter((l) => l.id !== actionModalLesson.id);
-    return computeSlotAvailability({
-      date: rescheduleDate,
-      durationMinutes: Number(actionModalLesson.durationMinutes) || 60,
-      pickupArea: actionModalLesson.pickupArea || 'PO19',
-      dropoffArea: actionModalLesson.dropoffArea || actionModalLesson.pickupArea || 'PO19',
-      lessons: otherLessons,
-      unavailability,
-      rotaEvents,
-      settings,
-    });
-  }, [actionModalLesson, rescheduleDate, lessons, unavailability, rotaEvents, settings]);
-
-  const myLessons = useMemo(
-    () =>
-      lessons
-        .filter((l) => l.pupilId === currentUser.id && l.status !== 'cancelled')
-        .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`)),
-    [lessons, currentUser.id]
-  );
-
-  const lessonsNeeding24hConfirm = useMemo(
-    () => myLessons.filter((l) => l.status === 'confirmed' && l.reminderSent && !l.pupilConfirmed24h),
-    [myLessons]
-  );
-
-  const handleBookSubmit = async (e) => {
-    e.preventDefault();
-    if (!selectedTime) return;
-    const validOccurrences = recurringPreview.filter((item) => item.available);
-    if (validOccurrences.length === 0) return;
-
-    const payload = validOccurrences.map((item) => ({
-      date: item.date,
-      startTime: item.startTime,
-      durationMinutes,
-      pickupArea: pickupOption?.area || 'PO19',
-      pickupLocation: pickupOption?.value || 'Chichester',
-      dropoffArea: dropoffOption?.area || 'PO19',
-      dropoffLocation: dropoffOption?.value || 'Chichester',
-      focusTopic,
-      bookingType: repeatIntervalWeeks > 0 ? 'repeat' : 'single',
-    }));
-
-    await onCreateBookingRequest(payload);
-    setSelectedTime('');
-  };
-
-  const handleBook10BlockSubmit = async (e) => {
-    e.preventDefault();
-    if (evaluatedBlockRows.length < 10 || evaluatedBlockRows.some((r) => !r.isAvailable)) return;
-
-    const payload = evaluatedBlockRows.map((row) => ({
-      date: row.date,
-      startTime: row.startTime,
-      durationMinutes: blockDurationMinutes,
-      pickupArea: pickupOption?.area || 'PO19',
-      pickupLocation: pickupOption?.value || 'Chichester',
-      dropoffArea: dropoffOption?.area || 'PO19',
-      dropoffLocation: dropoffOption?.value || 'Chichester',
-      focusTopic,
-      bookingType: 'block10',
-    }));
-
-    await onCreateBookingRequest(payload);
-  };
-
-  const openLessonActionModal = (lesson, initialStep = 'choice') => {
-    setActionModalLesson(lesson);
-    setActionModalStep(initialStep);
-    setRescheduleDate(normalizeDateStr(lesson.date) || getTodayDateStr());
-    setRescheduleTime('');
-  };
-
-  const toggleBlockDay = (dayIndex) => {
-    setBlockDaysOfWeek((prev) =>
-      prev.includes(dayIndex)
-        ? prev.length > 1
-          ? prev.filter((d) => d !== dayIndex)
-          : prev
-        : [...prev, dayIndex].sort((a, b) => a - b)
-    );
-  };
-
-  const effectiveBlockPrice = useMemo(() => {
-    const custom = currentUser.customRates || {};
-    return custom.priceBlock10 !== undefined && custom.priceBlock10 !== ''
-      ? Number(custom.priceBlock10)
-      : Number(settings.priceBlock10) || 350;
-  }, [currentUser.customRates, settings.priceBlock10]);
-
-  const allBlockSlotsAvailable =
-    evaluatedBlockRows.length === 10 && evaluatedBlockRows.every((r) => r.isAvailable);
-
-  return (
-    <div className="space-y-6">
-      {lessonsNeeding24hConfirm.map((l) => (
-        <div
-          key={l.id}
-          className="p-4 rounded-2xl bg-amber-100 border border-amber-300 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-        >
-          <div>
-            <p className="text-xs font-extrabold uppercase tracking-wider text-amber-800">
-              24-Hour Lesson Confirmation Needed
-            </p>
-            <p className="text-sm font-bold text-slate-900 mt-0.5">
-              Tomorrow ({formatDisplayDate(l.date)}) at {l.startTime} • Pick-up:{' '}
-              {l.pickupLocation || l.pickupArea}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => onConfirm24hAttendance(l.id)}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold self-start sm:self-auto"
-          >
-            Confirm Still Attending
-          </button>
-        </div>
-      ))}
-
-      <div className="bg-sky-50 border border-sky-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <p className="text-xs sm:text-sm text-sky-900">
-          <strong>Tip:</strong> Need to save your full home address, add alternative pick-up/drop-off
-          locations, or sync your lessons to Apple/Google Calendar? You can manage all of those in{' '}
-          <strong>Settings (⚙️)</strong>.
-        </p>
-        <button
-          type="button"
-          onClick={onGoToSettings}
-          className="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold whitespace-nowrap self-start sm:self-auto"
-        >
-          Open Settings
-        </button>
-      </div>
-
-      {/* Booking Card with Mode Switcher */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
-            <h2 className="text-lg font-bold text-slate-900">Book a Driving Lesson</h2>
-            <p className="text-xs text-slate-500">
-              Book a single lesson, set up automatic repeat bookings, or schedule a 10-lesson
-              block at once.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 border border-slate-200">
-            <button
-              type="button"
-              onClick={() => setBookingMode('single')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${
-                bookingMode === 'single'
-                  ? 'bg-slate-900 text-white shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Single / Repeat Lesson
-            </button>
-            <button
-              type="button"
-              onClick={() => setBookingMode('block10')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${
-                bookingMode === 'block10'
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              10-Lesson Block (£{effectiveBlockPrice.toFixed(0)})
-            </button>
-          </div>
-        </div>
-
-        {/* Shared Pick-up, Drop-off & Focus Controls */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">Pick-Up Location</label>
-            <select
-              value={pickupChoiceId}
-              onChange={(e) => {
-                setPickupChoiceId(e.target.value);
-                setSelectedTime('');
-              }}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 [color-scheme:light] text-sm"
-            >
-              {locationOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Drop-Off Location
-            </label>
-            <select
-              value={dropoffChoiceId}
-              onChange={(e) => {
-                setDropoffChoiceId(e.target.value);
-                setSelectedTime('');
-              }}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 [color-scheme:light] text-sm"
-            >
-              {locationOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Lesson Focus / Skill Goal
-            </label>
-            <input
-              type="text"
-              value={focusTopic}
-              onChange={(e) => setFocusTopic(e.target.value)}
-              placeholder="e.g. Roundabouts, Parallel Parking"
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 [color-scheme:light] text-sm"
-            />
-          </div>
-        </div>
-
-        {/* MODE 1: SINGLE OR REPEAT BOOKING */}
-        {bookingMode === 'single' && (
-          <form onSubmit={handleBookSubmit} className="space-y-4 pt-2 border-t border-slate-100">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  First Lesson Date
-                </label>
-                <CalendarDateInput
-                  value={selectedDate}
-                  minDate={getTodayDateStr()}
-                  onChange={(newDate) => {
-                    setSelectedDate(newDate);
-                    setSelectedTime('');
-                  }}
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Duration</label>
-                <select
-                  value={durationMinutes}
-                  onChange={(e) => {
-                    setDurationMinutes(Number(e.target.value));
-                    setSelectedTime('');
-                  }}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 [color-scheme:light] text-sm"
-                >
-                  <option value={60}>1 Hour (60 mins)</option>
-                  <option value={90}>1.5 Hours (90 mins)</option>
-                  <option value={120}>2 Hours (120 mins)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Repeat Schedule
-                </label>
-                <select
-                  value={repeatIntervalWeeks}
-                  onChange={(e) => setRepeatIntervalWeeks(Number(e.target.value))}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 [color-scheme:light] text-sm font-medium"
-                >
-                  <option value={0}>Does not repeat (One-off)</option>
-                  <option value={1}>Repeat every week</option>
-                  <option value={2}>Repeat every 2 weeks</option>
-                  <option value={3}>Repeat every 3 weeks</option>
-                  <option value={4}>Repeat every 4 weeks</option>
-                </select>
-              </div>
-
-              {repeatIntervalWeeks > 0 && (
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Number of Lessons
-                  </label>
-                  <select
-                    value={repeatCount}
-                    onChange={(e) => setRepeatCount(Number(e.target.value))}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 [color-scheme:light] text-sm font-medium"
-                  >
-                    {[2, 3, 4, 5, 6, 8, 10].map((n) => (
-                      <option key={n} value={n}>
-                        {n} lessons total
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-2">
-                Available Start Times on {formatDisplayDate(selectedDate)} (07:00 – 18:00)
-              </label>
-              <div className="grid grid-cols-3 sm:grid-cols-6 md:grid-cols-8 gap-2">
-                {computedSlots.map((slot) => {
-                  const isSelected = selectedTime === slot.startTime;
-                  return (
-                    <button
-                      key={slot.startTime}
-                      type="button"
-                      disabled={!slot.available}
-                      onClick={() => setSelectedTime(slot.startTime)}
-                      className={`py-2 px-2 rounded-xl text-xs font-bold border transition-all ${
-                        !slot.available
-                          ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
-                          : isSelected
-                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
-                          : 'bg-white text-slate-800 border-slate-300 hover:border-emerald-500'
-                      }`}
-                    >
-                      {slot.startTime}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {selectedTime && repeatIntervalWeeks > 0 && (
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
-                  Repeat Booking Dates Preview (Every{' '}
-                  {repeatIntervalWeeks === 1 ? 'Week' : `${repeatIntervalWeeks} Weeks`} at{' '}
-                  {selectedTime})
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {recurringPreview.map((occ, idx) => (
-                    <div
-                      key={occ.date}
-                      className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between ${
-                        occ.available
-                          ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
-                          : 'bg-red-50 border-red-200 text-red-700'
-                      }`}
-                    >
-                      <span className="font-bold">
-                        #{idx + 1}: {formatDisplayDate(occ.date)}
-                      </span>
-                      <span className="font-extrabold">
-                        {occ.available ? '✓ Open' : '✕ Clashes'}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-                {recurringPreview.some((o) => !o.available) && (
-                  <p className="text-[11px] text-amber-800 font-semibold">
-                    Note: Any clashing dates shown in red will be skipped automatically; all open
-                    dates shown in green will be booked.
-                  </p>
-                )}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={!selectedTime || recurringPreview.filter((o) => o.available).length === 0}
-              className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-sm disabled:opacity-40"
-            >
-              {!selectedTime
-                ? 'Select an Available Start Time Above'
-                : repeatIntervalWeeks > 0
-                ? `Book & Confirm ${recurringPreview.filter((o) => o.available).length} Repeat Lesson(s)`
-                : `Book & Confirm ${durationMinutes}min Lesson at ${selectedTime}`}
-            </button>
-          </form>
-        )}
-
-        {/* MODE 2: 10-LESSON BLOCK BOOKING BUILDER */}
-        {bookingMode === 'block10' && (
-          <form
-            onSubmit={handleBook10BlockSubmit}
-            className="space-y-5 pt-3 border-t border-slate-100"
-          >
-            <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <div>
-                <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-800">
-                  10-Lesson Block Booking Package
-                </p>
-                <p className="text-xs text-emerald-900 mt-0.5">
-                  Choose your preferred day(s) of the week and start date to auto-fill 10 lessons,
-                  then fine-tune any individual date or time below.
-                </p>
-              </div>
-              <span className="text-base font-black text-emerald-800 whitespace-nowrap">
-                Block Rate: £{effectiveBlockPrice.toFixed(2)}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Start Date</label>
-                <CalendarDateInput
-                  value={blockStartDate}
-                  minDate={getTodayDateStr()}
-                  onChange={(val) => setBlockStartDate(val)}
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Lesson Length
-                </label>
-                <select
-                  value={blockDurationMinutes}
-                  onChange={(e) => setBlockDurationMinutes(Number(e.target.value))}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                >
-                  <option value={60}>1 Hour (60 mins)</option>
-                  <option value={90}>1.5 Hours (90 mins)</option>
-                  <option value={120}>2 Hours (120 mins)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Default Lesson Time
-                </label>
-                <select
-                  value={blockDefaultTime}
-                  onChange={(e) => setBlockDefaultTime(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                >
-                  {Array.from({ length: 23 }, (_, idx) => minutesToTime(7 * 60 + idx * 30)).map(
-                    (t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    )
-                  )}
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                Preferred Day(s) of the Week
-              </label>
-              <div className="flex flex-wrap gap-2">
-                {[
-                  { label: 'Mon', day: 1 },
-                  { label: 'Tue', day: 2 },
-                  { label: 'Wed', day: 3 },
-                  { label: 'Thu', day: 4 },
-                  { label: 'Fri', day: 5 },
-                  { label: 'Sat', day: 6 },
-                  { label: 'Sun', day: 0 },
-                ].map(({ label, day }) => {
-                  const active = blockDaysOfWeek.includes(day);
-                  return (
-                    <button
-                      key={day}
-                      type="button"
-                      onClick={() => toggleBlockDay(day)}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                        active
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-700 border-slate-300 hover:border-slate-500'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <p className="text-xs font-bold text-slate-700">
-                Your 10 Block Lesson Dates &amp; Times (customize any row below):
-              </p>
-              <div className="space-y-2">
-                {evaluatedBlockRows.map((row, idx) => (
-                  <div
-                    key={row.index}
-                    className={`p-3 rounded-xl border grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center ${
-                      row.isAvailable
-                        ? 'bg-slate-50 border-slate-200'
-                        : 'bg-red-50/70 border-red-200'
-                    }`}
-                  >
-                    <div className="sm:col-span-2 text-xs font-extrabold text-slate-800">
-                      Lesson {row.index} of 10
-                    </div>
-
-                    <div className="sm:col-span-5">
-                      <CalendarDateInput
-                        value={row.date}
-                        minDate={getTodayDateStr()}
-                        onChange={(newDate) => {
-                          setBlockScheduleRows((prev) =>
-                            prev.map((r, rIdx) => (rIdx === idx ? { ...r, date: newDate } : r))
-                          );
-                        }}
-                      />
-                    </div>
-
-                    <div className="sm:col-span-3">
-                      <select
-                        value={row.startTime}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setBlockScheduleRows((prev) =>
-                            prev.map((r, rIdx) => (rIdx === idx ? { ...r, startTime: val } : r))
-                          );
-                        }}
-                        className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold"
-                      >
-                        {!row.isAvailable && (
-                          <option value={row.startTime}>{row.startTime} (Unavailable)</option>
-                        )}
-                        {row.availableSlots.map((s) => (
-                          <option key={s.startTime} value={s.startTime}>
-                            {s.startTime}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="sm:col-span-2 text-right">
-                      {row.isAvailable ? (
-                        <span className="text-xs font-extrabold text-emerald-700">✓ Available</span>
-                      ) : (
-                        <span className="text-xs font-extrabold text-red-600">
-                          Pick open time
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={!allBlockSlotsAvailable}
-              className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-sm disabled:opacity-40"
-            >
-              {allBlockSlotsAvailable
-                ? 'Book & Confirm All 10 Block Lessons'
-                : 'Select an Available Time for All 10 Lessons to Continue'}
-            </button>
-          </form>
-        )}
-      </div>
-
-      {/* Pupil's Booked & Completed Lessons List */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-        <h2 className="text-lg font-bold text-slate-900 mb-4">My Booked &amp; Completed Lessons</h2>
-        {myLessons.length === 0 ? (
-          <p className="text-sm text-slate-500">You haven’t booked any lessons yet.</p>
-        ) : (
-          <div className="space-y-3">
-            {myLessons.map((l) => (
-              <div
-                key={l.id}
-                className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-              >
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-bold text-slate-900">
-                      {formatDisplayDate(l.date)} at {l.startTime} ({l.durationMinutes} mins)
-                    </span>
-                    <span
-                      className={`text-xs px-2.5 py-0.5 rounded-full font-bold uppercase ${
-                        l.status === 'completed'
-                          ? 'bg-sky-100 text-sky-800'
-                          : l.status === 'confirmed'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-red-100 text-red-700'
-                      }`}
-                    >
-                      {l.status === 'completed' ? 'Delivered' : l.status}
-                    </span>
-                    {l.bookingType === 'block10' && (
-                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 font-bold">
-                        10-Lesson Block
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-slate-600 mt-1">
-                    <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
-                    <strong>Drop-off:</strong> {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                  </p>
-                </div>
-
-                {l.status === 'confirmed' && (
-                  <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-                    <a
-                      href={buildGoogleCalendarUrl(l)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-bold"
-                    >
-                      + Google Cal
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => openLessonActionModal(l, 'reschedule')}
-                      className="px-3 py-1.5 rounded-xl bg-white border border-sky-300 hover:bg-sky-50 text-sky-700 text-xs font-bold"
-                    >
-                      Reschedule
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openLessonActionModal(l, 'choice')}
-                      className="px-3 py-1.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-600 text-xs font-bold"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Cancel or Reschedule Pop-up Modal */}
-      {actionModalLesson && (
-        <div className="fixed inset-0 z-50 bg-slate-900/75 flex items-center justify-center p-4">
-          <div className="max-w-lg w-full bg-white rounded-3xl border border-slate-200 shadow-2xl overflow-hidden">
-            <div className="bg-slate-900 text-white px-6 py-4 flex items-center justify-between">
-              <h3 className="font-bold text-base">
-                {actionModalStep === 'choice'
-                  ? 'Cancel or Reschedule Lesson?'
-                  : 'Reschedule Driving Lesson'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setActionModalLesson(null)}
-                className="text-slate-300 hover:text-white text-sm font-bold"
-              >
-                ✕
-              </button>
-            </div>
-
-            {actionModalStep === 'choice' ? (
-              <div className="p-6 space-y-5">
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
-                  <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Selected Lesson
-                  </p>
-                  <p className="text-sm font-bold text-slate-900 mt-1">
-                    {formatDisplayDate(actionModalLesson.date)} at {actionModalLesson.startTime} (
-                    {actionModalLesson.durationMinutes} mins)
-                  </p>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Pick-up: {actionModalLesson.pickupLocation || actionModalLesson.pickupArea}
-                  </p>
-                </div>
-
-                <p className="text-sm text-slate-700">
-                  Would you prefer to move this lesson to another available day/time, or cancel it
-                  permanently?
-                </p>
-
-                <div className="flex flex-col sm:flex-row gap-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActionModalStep('reschedule');
-                      setRescheduleTime('');
-                    }}
-                    className="flex-1 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-sm"
-                  >
-                    Reschedule Lesson
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const id = actionModalLesson.id;
-                      setActionModalLesson(null);
-                      await onCancelLesson(id);
-                    }}
-                    className="flex-1 py-3 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold"
-                  >
-                    Cancel Permanently
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setActionModalLesson(null)}
-                  className="w-full py-2 text-xs font-bold text-slate-500 hover:text-slate-800"
-                >
-                  Keep Lesson as Booked
-                </button>
-              </div>
-            ) : (
-              <div className="p-6 space-y-4">
-                <div className="p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
-                  Moving your <strong>{actionModalLesson.durationMinutes}-minute</strong> lesson
-                  currently on <strong>{formatDisplayDate(actionModalLesson.date)}</strong> at{' '}
-                  <strong>{actionModalLesson.startTime}</strong>.
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Choose New Date
-                  </label>
-                  <CalendarDateInput
-                    value={rescheduleDate}
-                    minDate={getTodayDateStr()}
-                    onChange={(d) => {
-                      setRescheduleDate(d);
-                      setRescheduleTime('');
-                    }}
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-2">
-                    Available Start Times on {formatDisplayDate(rescheduleDate)}
-                  </label>
-                  <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 max-h-48 overflow-y-auto pr-1">
-                    {rescheduleComputedSlots.map((slot) => {
-                      const active = rescheduleTime === slot.startTime;
-                      return (
-                        <button
-                          key={slot.startTime}
-                          type="button"
-                          disabled={!slot.available}
-                          onClick={() => setRescheduleTime(slot.startTime)}
-                          className={`py-2 px-1.5 rounded-xl text-xs font-bold border transition-all ${
-                            !slot.available
-                              ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
-                              : active
-                              ? 'bg-emerald-600 text-white border-emerald-600'
-                              : 'bg-white text-slate-800 border-slate-300 hover:border-emerald-500'
-                          }`}
-                        >
-                          {slot.startTime}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setActionModalLesson(null)}
-                    className="px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 text-xs font-bold"
-                  >
-                    Close
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!rescheduleTime}
-                    onClick={async () => {
-                      const id = actionModalLesson.id;
-                      setActionModalLesson(null);
-                      await onRescheduleLesson(id, rescheduleDate, rescheduleTime);
-                    }}
-                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-40"
-                  >
-                    Confirm New Time
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 11. GOOGLE CALENDAR-STYLE DIARY VIEW (INSTRUCTOR MONTH / WEEK / SCHEDULE)
-// ---------------------------------------------------------------------------
-function GoogleStyleDiaryView({
-  isInstructor,
-  currentUser,
-  lessons,
-  unavailability,
-  rotaEvents,
-}) {
-  const [viewMode, setViewMode] = useState('month');
-  const [selectedDate, setSelectedDate] = useState(getTodayDateStr());
-  const [cursorDate, setCursorDate] = useState(() => {
-    const now = new Date();
-    return new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  });
-
-  const visibleLessons = useMemo(() => {
-    const active = lessons.filter((l) => l.status !== 'cancelled' && l.status !== 'declined');
-    if (isInstructor) return active;
-    return active.filter((l) => l.pupilId === currentUser.id);
-  }, [lessons, isInstructor, currentUser.id]);
-
-  const getEventsForDate = (dateStr) => {
-    const dayLessons = visibleLessons.filter((l) => normalizeDateStr(l.date) === dateStr);
-    const dayUnavail = isInstructor
-      ? unavailability.filter((u) => normalizeDateStr(u.date) === dateStr)
-      : [];
-    const dayRota = isInstructor
-      ? rotaEvents.filter((r) => normalizeDateStr(r.date) === dateStr)
-      : [];
-    return { dayLessons, dayUnavail, dayRota };
-  };
-
-  const navigatePeriod = (dir) => {
-    const next = new Date(cursorDate);
-    if (viewMode === 'month') {
-      next.setMonth(next.getMonth() + dir);
-    } else {
-      next.setDate(next.getDate() + dir * 7);
-    }
-    setCursorDate(next);
-  };
-
-  const monthGridDays = useMemo(() => {
-    const year = cursorDate.getFullYear();
-    const month = cursorDate.getMonth();
-    const firstOfMonth = new Date(year, month, 1);
-    const startOffset = (firstOfMonth.getDay() + 6) % 7;
-    const gridStart = new Date(year, month, 1 - startOffset);
-    const days = [];
-    for (let i = 0; i < 42; i++) {
-      const d = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
-      const dStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-        d.getDate()
-      ).padStart(2, '0')}`;
-      days.push({
-        dateObj: d,
-        dateStr: dStr,
-        inCurrentMonth: d.getMonth() === month,
-      });
-    }
-    return days;
-  }, [cursorDate]);
-
-  const weekGridDays = useMemo(() => {
-    const dayOffset = (cursorDate.getDay() + 6) % 7;
-    const monday = new Date(
-      cursorDate.getFullYear(),
-      cursorDate.getMonth(),
-      cursorDate.getDate() - dayOffset
-    );
-    const days = [];
-    for (let i = 0; i < 7; i++) {
-      const d = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i);
-      const dStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-        d.getDate()
-      ).padStart(2, '0')}`;
-      days.push({ dateObj: d, dateStr: dStr });
-    }
-    return days;
-  }, [cursorDate]);
-
-  const selectedDayAgenda = useMemo(
-    () => getEventsForDate(selectedDate),
-    [selectedDate, visibleLessons, unavailability, rotaEvents, isInstructor]
-  );
-
-  const upcomingScheduleLessons = useMemo(() => {
-    const today = getTodayDateStr();
-    return [...visibleLessons]
-      .filter((l) => normalizeDateStr(l.date) >= today)
-      .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`));
-  }, [visibleLessons]);
-
-  return (
-    <div className="space-y-6">
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              const now = new Date();
-              setCursorDate(new Date(now.getFullYear(), now.getMonth(), now.getDate()));
-              setSelectedDate(getTodayDateStr());
-            }}
-            className="px-3.5 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800"
-          >
-            Today
-          </button>
-          <button
-            type="button"
-            onClick={() => navigatePeriod(-1)}
-            className="px-2.5 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-sm font-bold"
-          >
-            ‹
-          </button>
-          <button
-            type="button"
-            onClick={() => navigatePeriod(1)}
-            className="px-2.5 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-sm font-bold"
-          >
-            ›
-          </button>
-          <h2 className="text-base sm:text-lg font-extrabold text-slate-900 ml-2">
-            {cursorDate.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })}
-          </h2>
-        </div>
-
-        <div className="flex items-center bg-slate-100 p-1 rounded-xl">
-          {['month', 'week', 'schedule'].map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              onClick={() => setViewMode(mode)}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold capitalize transition-all ${
-                viewMode === mode
-                  ? 'bg-slate-900 text-white shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {mode}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {viewMode === 'month' && (
-        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
-          <div className="grid grid-cols-7 bg-slate-50 border-b border-slate-200 text-center py-2 text-xs font-bold text-slate-500">
-            {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
-              <div key={d}>{d}</div>
-            ))}
-          </div>
-          <div className="grid grid-cols-7">
-            {monthGridDays.map(({ dateObj, dateStr, inCurrentMonth }) => {
-              const { dayLessons, dayUnavail, dayRota } = getEventsForDate(dateStr);
-              const isSelected = dateStr === selectedDate;
-              const isToday = dateStr === getTodayDateStr();
-
-              return (
-                <button
-                  key={dateStr}
-                  type="button"
-                  onClick={() => setSelectedDate(dateStr)}
-                  className={`min-h-[82px] p-2 border-b border-r border-slate-100 text-left flex flex-col justify-between transition-colors ${
-                    isSelected
-                      ? 'bg-emerald-50/70 ring-2 ring-inset ring-emerald-500'
-                      : inCurrentMonth
-                      ? 'bg-white hover:bg-slate-50'
-                      : 'bg-slate-50/60 text-slate-400'
-                  }`}
-                >
-                  <span
-                    className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center ${
-                      isToday ? 'bg-emerald-600 text-white' : ''
-                    }`}
-                  >
-                    {dateObj.getDate()}
-                  </span>
-
-                  <div className="space-y-1 w-full mt-1">
-                    {dayLessons.some((l) => l.status === 'confirmed') && (
-                      <div
-                        className="h-1.5 w-full rounded-full bg-emerald-500"
-                        title="Confirmed Lesson(s)"
-                      />
-                    )}
-                    {dayLessons.some((l) => l.status === 'completed') && (
-                      <div
-                        className="h-1.5 w-full rounded-full bg-sky-500"
-                        title="Completed Lesson(s)"
-                      />
-                    )}
-                    {(dayUnavail.length > 0 || dayRota.length > 0) && (
-                      <div
-                        className="h-1.5 w-full rounded-full bg-indigo-400"
-                        title="Work Rota / Unavailable"
-                      />
-                    )}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {viewMode === 'week' && (
-        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
-          <div className="grid grid-cols-7 divide-x divide-slate-200">
-            {weekGridDays.map(({ dateObj, dateStr }) => {
-              const { dayLessons, dayUnavail, dayRota } = getEventsForDate(dateStr);
-              const isSelected = dateStr === selectedDate;
-              const isToday = dateStr === getTodayDateStr();
-
-              return (
-                <button
-                  key={dateStr}
-                  type="button"
-                  onClick={() => setSelectedDate(dateStr)}
-                  className={`min-h-[150px] p-3 text-left flex flex-col justify-between transition-colors ${
-                    isSelected ? 'bg-emerald-50/70' : 'bg-white hover:bg-slate-50'
-                  }`}
-                >
-                  <div>
-                    <p className="text-[11px] font-bold uppercase text-slate-400">
-                      {dateObj.toLocaleDateString('en-GB', { weekday: 'short' })}
-                    </p>
-                    <span
-                      className={`mt-1 inline-flex w-7 h-7 rounded-full text-xs font-bold items-center justify-center ${
-                        isToday ? 'bg-emerald-600 text-white' : 'text-slate-900'
-                      }`}
-                    >
-                      {dateObj.getDate()}
-                    </span>
-                  </div>
-
-                  <div className="space-y-1.5 w-full mt-3">
-                    {dayLessons.map((l) => (
-                      <div key={l.id} className="space-y-0.5">
-                        <div
-                          className={`h-1.5 w-full rounded-full ${
-                            l.status === 'completed' ? 'bg-sky-500' : 'bg-emerald-500'
-                          }`}
-                        />
-                        <p className="text-[10px] font-bold text-slate-700 truncate">
-                          {l.startTime} {isInstructor ? l.pupilName : 'Lesson'}
-                        </p>
-                      </div>
-                    ))}
-                    {(dayUnavail.length > 0 || dayRota.length > 0) && (
-                      <div className="h-1.5 w-full rounded-full bg-indigo-400" />
-                    )}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {viewMode === 'schedule' && (
-        <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-3">
-          <h3 className="text-base font-bold text-slate-900">Upcoming Agenda Schedule</h3>
-          {upcomingScheduleLessons.length === 0 ? (
-            <p className="text-sm text-slate-500">No upcoming lessons on your schedule.</p>
-          ) : (
-            upcomingScheduleLessons.map((l) => (
-              <div
-                key={l.id}
-                className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
-              >
-                <div>
-                  <span className="text-xs font-extrabold uppercase text-emerald-700">
-                    {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                  </span>
-                  <p className="font-bold text-slate-900 text-sm mt-0.5">
-                    {isInstructor ? l.pupilName : SCHOOL_NAME} — {l.focusTopic}
-                  </p>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Pick-up: {l.pickupLocation || l.pickupArea} • Drop-off:{' '}
-                    {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                  </p>
-                </div>
-                <span className="px-2.5 py-1 rounded-full text-xs font-bold uppercase self-start sm:self-center bg-emerald-100 text-emerald-800">
-                  {l.status === 'completed' ? 'Delivered' : l.status}
-                </span>
-              </div>
-            ))
-          )}
-        </div>
-      )}
-
-      {viewMode !== 'schedule' && (
-        <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-base font-bold text-slate-900">
-              Agenda for {formatDisplayDate(selectedDate)}
-            </h3>
-            <div className="flex items-center gap-3 text-xs font-semibold text-slate-600">
-              <span className="flex items-center gap-1.5">
-                <span className="w-3 h-1.5 rounded-full bg-emerald-500 inline-block" /> Booked
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="w-3 h-1.5 rounded-full bg-sky-500 inline-block" /> Delivered
-              </span>
-              {isInstructor && (
-                <span className="flex items-center gap-1.5">
-                  <span className="w-3 h-1.5 rounded-full bg-indigo-400 inline-block" /> Work Rota /
-                  Blocked
-                </span>
-              )}
-            </div>
-          </div>
-
-          {selectedDayAgenda.dayLessons.length === 0 &&
-          selectedDayAgenda.dayUnavail.length === 0 &&
-          selectedDayAgenda.dayRota.length === 0 ? (
-            <p className="text-sm text-slate-500">Nothing scheduled for this date.</p>
-          ) : (
-            <div className="space-y-2.5">
-              {selectedDayAgenda.dayLessons.map((l) => (
-                <div
-                  key={l.id}
-                  className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
-                >
-                  <div>
-                    <p className="text-sm font-bold text-slate-900">
-                      {l.startTime} ({l.durationMinutes} mins) —{' '}
-                      {isInstructor ? l.pupilName : 'Driving Lesson'}
-                    </p>
-                    <p className="text-xs text-slate-700 mt-0.5">
-                      <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
-                      <strong>Drop-off:</strong>{' '}
-                      {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                    </p>
-                  </div>
-                  <span className="text-xs font-bold uppercase px-2.5 py-1 rounded-full bg-white border border-slate-200">
-                    {l.status === 'completed' ? 'Delivered' : l.status}
-                  </span>
-                </div>
-              ))}
-
-              {selectedDayAgenda.dayRota.map((r) => (
-                <div
-                  key={r.id}
-                  className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/60 text-xs text-indigo-900 font-semibold"
-                >
-                  Work Rota: {r.title} ({r.allDay ? 'All Day' : `${r.startTime} – ${r.endTime}`}) •
-                  Blocks 1h before &amp; 1h after
-                </div>
-              ))}
-
-              {selectedDayAgenda.dayUnavail.map((u) => (
-                <div
-                  key={u.id}
-                  className="p-3.5 rounded-xl border border-slate-300 bg-slate-100 text-xs text-slate-800 font-semibold"
-                >
-                  Unavailable: {u.reason} ({u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`})
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 12. INSTRUCTOR PUPILS DIRECTORY (HOURS, LESSONS, CUSTOM RATES, LICENCE & SYLLABUS)
-// ---------------------------------------------------------------------------
-function InstructorPupilsDirectoryView({
-  accounts,
-  lessons,
-  settings,
-  onUpdateTopicStatus,
-  onUpdateInstructorNotes,
-  onUpdatePupilTestDates,
-  onMessagePupil,
-}) {
-  const pupils = useMemo(() => accounts.filter((acc) => acc.role === 'pupil'), [accounts]);
-  const [selectedPupilId, setSelectedPupilId] = useState(null);
-  const [activeSubView, setActiveSubView] = useState('lessons'); // 'lessons' | 'rates' | 'addresses' | 'licence' | 'syllabus'
-  const [lessonFilterTab, setLessonFilterTab] = useState('future'); // 'future' | 'past'
-
-  const [licenceNumber, setLicenceNumber] = useState('');
-  const [licenceExpiryDate, setLicenceExpiryDate] = useState('');
-  const [licenceCheckCode, setLicenceCheckCode] = useState('');
-  const [licenceNeedsGlasses, setLicenceNeedsGlasses] = useState(false);
-  const [licenceVerified, setLicenceVerified] = useState(false);
-
-  const [showManualHoursEditor, setShowManualHoursEditor] = useState(false);
-  const [hoursBookedDraft, setHoursBookedDraft] = useState(0);
-  const [hoursDeliveredDraft, setHoursDeliveredDraft] = useState(0);
-  const [hoursCancelledDraft, setHoursCancelledDraft] = useState(0);
-
-  const [rate1hrDraft, setRate1hrDraft] = useState('');
-  const [rate1_5hrDraft, setRate1_5hrDraft] = useState('');
-  const [rate2hrDraft, setRate2hrDraft] = useState('');
-  const [rateBlock10Draft, setRateBlock10Draft] = useState('');
-
-  const selectedPupil = useMemo(
-    () => pupils.find((p) => p.id === selectedPupilId) || null,
-    [pupils, selectedPupilId]
-  );
-
-  useEffect(() => {
-    if (!selectedPupil) return;
-    setLicenceNumber(selectedPupil.licenceNumber || '');
-    setLicenceExpiryDate(selectedPupil.licenceExpiryDate || '');
-    setLicenceCheckCode(selectedPupil.licenceCheckCode || '');
-    setLicenceNeedsGlasses(Boolean(selectedPupil.licenceNeedsGlasses));
-    setLicenceVerified(Boolean(selectedPupil.licenceVerified));
-    setHoursBookedDraft(Number(selectedPupil.hoursBooked) || 0);
-    setHoursDeliveredDraft(Number(selectedPupil.hoursDelivered) || 0);
-    setHoursCancelledDraft(Number(selectedPupil.hoursCancelled) || 0);
-
-    const custom = selectedPupil.customRates || {};
-    setRate1hrDraft(custom.price1hr ?? '');
-    setRate1_5hrDraft(custom.price1_5hr ?? '');
-    setRate2hrDraft(custom.price2hr ?? '');
-    setRateBlock10Draft(custom.priceBlock10 ?? '');
-    setShowManualHoursEditor(false);
-  }, [selectedPupil]);
-
-  const pupilLessons = useMemo(() => {
-    if (!selectedPupil) return [];
-    return lessons.filter((l) => l.pupilId === selectedPupil.id);
-  }, [lessons, selectedPupil]);
-
-  const futurePupilLessons = useMemo(() => {
-    return pupilLessons
-      .filter((l) => l.status === 'confirmed' && !l.delivered)
-      .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`));
-  }, [pupilLessons]);
-
-  const pastPupilLessons = useMemo(() => {
-    return pupilLessons
-      .filter((l) => l.status === 'completed' || l.delivered || l.status === 'cancelled')
-      .sort((a, b) => `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`));
-  }, [pupilLessons]);
-
-  const calculateProgressPct = (pupil) => {
-    const progressMap = pupil.syllabusProgress || {};
-    const total = DVSA_SYLLABUS_TOPICS.length;
-    if (!total) return 0;
-    let score = 0;
-    DVSA_SYLLABUS_TOPICS.forEach((topic) => {
-      const status = progressMap[topic.id] || 'not_started';
-      if (status === 'introduced') score += 0.33;
-      else if (status === 'prompted') score += 0.66;
-      else if (status === 'independent') score += 1;
-    });
-    return Math.round((score / total) * 100);
-  };
-
-  const handleSaveLicenceDetails = async (e) => {
-    e.preventDefault();
-    if (!selectedPupil) return;
-    await onUpdatePupilTestDates(selectedPupil.id, {
-      licenceNumber: licenceNumber.trim().toUpperCase(),
-      licenceExpiryDate,
-      licenceCheckCode: licenceCheckCode.trim(),
-      licenceNeedsGlasses,
-      licenceVerified,
-    });
-  };
-
-  const handleSaveHoursTracker = async (e) => {
-    e.preventDefault();
-    if (!selectedPupil) return;
-    await onUpdatePupilTestDates(selectedPupil.id, {
-      hoursBooked: Number(hoursBookedDraft) || 0,
-      hoursDelivered: Number(hoursDeliveredDraft) || 0,
-      hoursCancelled: Number(hoursCancelledDraft) || 0,
-    });
-    setShowManualHoursEditor(false);
-  };
-
-  const handleSaveCustomRates = async (e) => {
-    e.preventDefault();
-    if (!selectedPupil) return;
-    const customRates = {
-      price1hr: rate1hrDraft === '' ? '' : Number(rate1hrDraft),
-      price1_5hr: rate1_5hrDraft === '' ? '' : Number(rate1_5hrDraft),
-      price2hr: rate2hrDraft === '' ? '' : Number(rate2hrDraft),
-      priceBlock10: rateBlock10Draft === '' ? '' : Number(rateBlock10Draft),
-    };
-    await onUpdatePupilTestDates(selectedPupil.id, { customRates });
-  };
-
-  const handleResetToSchoolDefaults = async () => {
-    if (!selectedPupil) return;
-    setRate1hrDraft('');
-    setRate1_5hrDraft('');
-    setRate2hrDraft('');
-    setRateBlock10Draft('');
-    await onUpdatePupilTestDates(selectedPupil.id, { customRates: {} });
-  };
-
-  return (
-    <div className="space-y-6">
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900">Pupil Directory</h2>
-          <p className="text-sm text-slate-500 mt-1">
-            Click on a pupil below to view their delivered/cancelled/booked hours, lesson history,
-            custom rates, addresses, driving licence verification, and DVSA syllabus progress.
-          </p>
-        </div>
-        <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 self-start sm:self-auto">
-          {pupils.length} {pupils.length === 1 ? 'Registered Pupil' : 'Registered Pupils'}
-        </span>
-      </div>
-
-      {pupils.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-500 text-sm">
-          No pupils registered yet. Once pupils sign up with your portal link, they will appear
-          here.
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {pupils.map((pupil) => {
-            const isSelected = pupil.id === selectedPupilId;
-            const pct = calculateProgressPct(pupil);
-            const effectiveRates = getEffectiveRatesForPupil(pupil, settings);
-
-            return (
-              <button
-                key={pupil.id}
-                type="button"
-                onClick={() => {
-                  setSelectedPupilId(pupil.id);
-                  setActiveSubView('lessons');
-                }}
-                className={`text-left p-5 rounded-2xl border transition-all ${
-                  isSelected
-                    ? 'bg-slate-900 text-white border-slate-900 shadow-md'
-                    : 'bg-white text-slate-900 border-slate-200 hover:border-emerald-400 hover:shadow-sm'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h3 className="font-bold text-base">{pupil.name}</h3>
-                    <p
-                      className={`text-xs mt-0.5 ${
-                        isSelected ? 'text-slate-300' : 'text-slate-500'
-                      }`}
-                    >
-                      {pupil.postcodeArea || 'Area not set'} • {pupil.email}
-                    </p>
-                  </div>
-                  <span
-                    className={`px-2.5 py-1 rounded-full text-xs font-bold ${
-                      isSelected
-                        ? 'bg-emerald-500 text-white'
-                        : 'bg-emerald-50 text-emerald-700'
-                    }`}
-                  >
-                    {pct}% Ready
-                  </span>
-                </div>
-
-                {/* Hours Summary Pills on Pupil Card */}
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  <span
-                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                      isSelected
-                        ? 'bg-emerald-500/20 text-emerald-200'
-                        : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                    }`}
-                  >
-                    Delivered: {Number(pupil.hoursDelivered) || 0}h
-                  </span>
-                  <span
-                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                      isSelected
-                        ? 'bg-red-500/20 text-red-200'
-                        : 'bg-red-50 text-red-700 border border-red-200'
-                    }`}
-                  >
-                    Cancelled: {Number(pupil.hoursCancelled) || 0}h
-                  </span>
-                  <span
-                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                      isSelected
-                        ? 'bg-sky-500/20 text-sky-200'
-                        : 'bg-sky-50 text-sky-800 border border-sky-200'
-                    }`}
-                  >
-                    Booked: {Number(pupil.hoursBooked) || 0}h
-                  </span>
-                  {effectiveRates.hasCustomRates && (
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                        isSelected
-                          ? 'bg-amber-500/20 text-amber-200'
-                          : 'bg-amber-50 text-amber-800 border border-amber-200'
-                      }`}
-                    >
-                      Custom Rate (£{effectiveRates.price1hr}/hr)
-                    </span>
-                  )}
-                </div>
-
-                <div className="mt-4">
-                  <div
-                    className={`w-full h-2 rounded-full overflow-hidden ${
-                      isSelected ? 'bg-slate-700' : 'bg-slate-100'
-                    }`}
-                  >
-                    <div
-                      className="h-full bg-emerald-500 rounded-full transition-all"
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Selected Pupil Full Profile Card */}
-      {selectedPupil && (
-        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
-          {/* Pupil Header */}
-          <div className="p-6 border-b border-slate-100 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-            <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-emerald-600">
-                Selected Pupil Profile
-              </span>
-              <h3 className="text-xl font-bold text-slate-900 mt-0.5">{selectedPupil.name}</h3>
-              <p className="text-sm text-slate-500">
-                {selectedPupil.phone || 'No phone number'} • {selectedPupil.email}
-              </p>
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveSubView('lessons')}
-                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
-                  activeSubView === 'lessons'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Lessons &amp; Hours
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveSubView('rates')}
-                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
-                  activeSubView === 'rates'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Lesson Rates
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveSubView('addresses')}
-                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
-                  activeSubView === 'addresses'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Pick-up &amp; Drop-off
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveSubView('licence')}
-                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
-                  activeSubView === 'licence'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Driving Licence
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveSubView('syllabus')}
-                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
-                  activeSubView === 'syllabus'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Syllabus &amp; Progress
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onMessagePupil(selectedPupil.id)}
-                className="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors shadow-sm"
-              >
-                Send Message →
-              </button>
-            </div>
-          </div>
-
-          {/* Hours Summary Strip (Delivered, Cancelled, Booked) */}
-          <div className="bg-slate-100 border-b border-slate-200 px-6 py-4">
-            <div className="grid grid-cols-3 gap-4 text-center">
-              <div>
-                <p className="text-xl sm:text-2xl font-extrabold text-emerald-600">
-                  {Number(selectedPupil.hoursDelivered) || 0} hrs
-                </p>
-                <p className="text-xs font-semibold text-slate-500 mt-0.5">Delivered</p>
-              </div>
-              <div>
-                <p className="text-xl sm:text-2xl font-extrabold text-red-600">
-                  {Number(selectedPupil.hoursCancelled) || 0} hrs
-                </p>
-                <p className="text-xs font-semibold text-slate-500 mt-0.5">Cancelled</p>
-              </div>
-              <div>
-                <p className="text-xl sm:text-2xl font-extrabold text-sky-600">
-                  {Number(selectedPupil.hoursBooked) || 0} hrs
-                </p>
-                <p className="text-xs font-semibold text-slate-500 mt-0.5">Booked</p>
-              </div>
-            </div>
-
-            <div className="mt-3 text-center">
-              <button
-                type="button"
-                onClick={() => setShowManualHoursEditor((prev) => !prev)}
-                className="text-[11px] font-bold text-slate-500 hover:text-slate-800 underline"
-              >
-                {showManualHoursEditor ? 'Hide Manual Adjustment' : 'Adjust Hours Manually'}
-              </button>
-            </div>
-
-            {showManualHoursEditor && (
-              <form
-                onSubmit={handleSaveHoursTracker}
-                className="mt-3 pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
-              >
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Hours Delivered
-                  </label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    min="0"
-                    value={hoursDeliveredDraft}
-                    onChange={(e) => setHoursDeliveredDraft(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Hours Cancelled
-                  </label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    min="0"
-                    value={hoursCancelledDraft}
-                    onChange={(e) => setHoursCancelledDraft(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Hours Booked
-                  </label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    min="0"
-                    value={hoursBookedDraft}
-                    onChange={(e) => setHoursBookedDraft(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
-                >
-                  Save Hours
-                </button>
-              </form>
-            )}
-          </div>
-
-          {/* Sub-Views Container */}
-          <div className="p-6">
-            {/* SUB-VIEW 1: FUTURE LESSONS & PAST LESSONS */}
-            {activeSubView === 'lessons' && (
-              <div className="space-y-5">
-                <div className="grid grid-cols-2 p-1 rounded-full bg-slate-100 border border-slate-200 max-w-md mx-auto">
-                  <button
-                    type="button"
-                    onClick={() => setLessonFilterTab('future')}
-                    className={`py-2 px-4 rounded-full text-xs sm:text-sm font-bold transition-all ${
-                      lessonFilterTab === 'future'
-                        ? 'bg-slate-900 text-white shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Future Lessons ({futurePupilLessons.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setLessonFilterTab('past')}
-                    className={`py-2 px-4 rounded-full text-xs sm:text-sm font-bold transition-all ${
-                      lessonFilterTab === 'past'
-                        ? 'bg-slate-900 text-white shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Past Lessons ({pastPupilLessons.length})
-                  </button>
-                </div>
-
-                {lessonFilterTab === 'future' && (
-                  <div className="space-y-3">
-                    {futurePupilLessons.length === 0 ? (
-                      <div className="text-center py-10 text-sm text-slate-500">
-                        No future lessons booked for {selectedPupil.name}.
-                      </div>
-                    ) : (
-                      futurePupilLessons.map((l) => (
-                        <div
-                          key={l.id}
-                          className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
-                        >
-                          <div>
-                            <p className="text-sm font-bold text-slate-900">
-                              {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes}{' '}
-                              mins)
-                            </p>
-                            <p className="text-xs text-slate-600 mt-0.5">
-                              <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
-                              <strong>Drop-off:</strong>{' '}
-                              {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                            </p>
-                            <p className="text-xs text-slate-500 mt-0.5">Focus: {l.focusTopic}</p>
-                          </div>
-                          <span className="text-xs font-extrabold text-sky-700 bg-sky-50 border border-sky-200 px-3 py-1 rounded-full self-start sm:self-center">
-                            Booked
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                )}
-
-                {lessonFilterTab === 'past' && (
-                  <div className="space-y-3">
-                    {pastPupilLessons.length === 0 ? (
-                      <div className="text-center py-10 text-sm text-slate-500">
-                        No past lessons recorded yet for {selectedPupil.name}.
-                      </div>
-                    ) : (
-                      pastPupilLessons.map((l) => {
-                        const isCancelled = l.status === 'cancelled';
-                        return (
-                          <div
-                            key={l.id}
-                            className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
-                          >
-                            <div>
-                              <p className="text-sm font-bold text-slate-900">
-                                {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes}{' '}
-                                mins)
-                              </p>
-                              <p className="text-xs text-slate-600 mt-0.5">
-                                <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
-                                <strong>Drop-off:</strong>{' '}
-                                {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                              </p>
-                              {l.instructorLessonNote && (
-                                <p className="text-xs text-slate-600 mt-1 italic">
-                                  Note: &ldquo;{l.instructorLessonNote}&rdquo;
-                                </p>
-                              )}
-                            </div>
-                            {isCancelled ? (
-                              <span className="text-xs font-extrabold text-red-600 self-start sm:self-center">
-                                Cancelled
-                              </span>
-                            ) : (
-                              <span className="text-xs font-extrabold text-emerald-600 self-start sm:self-center">
-                                Delivered
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* SUB-VIEW 2: CUSTOM LESSON RATES FOR THIS PUPIL */}
-            {activeSubView === 'rates' && (
-              <form
-                onSubmit={handleSaveCustomRates}
-                className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4"
-              >
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                  <div>
-                    <h4 className="text-base font-bold text-slate-900">
-                      Lesson Rates for {selectedPupil.name}
-                    </h4>
-                    <p className="text-xs text-slate-500">
-                      Set custom rates for this pupil below, or leave any box blank to use your
-                      default school rates (£{Number(settings.price1hr) || 38}/hr, £
-                      {Number(settings.price1_5hr) || 57}/1.5hr, £{Number(settings.price2hr) || 76}
-                      /2hr, £{Number(settings.priceBlock10) || 350}/block).
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleResetToSchoolDefaults}
-                    className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold self-start sm:self-auto"
-                  >
-                    Reset to School Defaults
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      1 Hour Rate (£)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.50"
-                      min="0"
-                      value={rate1hrDraft}
-                      onChange={(e) => setRate1hrDraft(e.target.value)}
-                      placeholder={`Default: £${Number(settings.price1hr) || 38}`}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      1.5 Hours Rate (£)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.50"
-                      min="0"
-                      value={rate1_5hrDraft}
-                      onChange={(e) => setRate1_5hrDraft(e.target.value)}
-                      placeholder={`Default: £${Number(settings.price1_5hr) || 57}`}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      2 Hours Rate (£)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.50"
-                      min="0"
-                      value={rate2hrDraft}
-                      onChange={(e) => setRate2hrDraft(e.target.value)}
-                      placeholder={`Default: £${Number(settings.price2hr) || 76}`}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      10-Lesson Block (£)
-                    </label>
-                    <input
-                      type="number"
-                      step="1"
-                      min="0"
-                      value={rateBlock10Draft}
-                      onChange={(e) => setRateBlock10Draft(e.target.value)}
-                      placeholder={`Default: £${Number(settings.priceBlock10) || 350}`}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
-                >
-                  Save Rates for {selectedPupil.name}
-                </button>
-              </form>
-            )}
-
-            {/* SUB-VIEW 3: PICK-UP & DROP-OFF ADDRESSES */}
-            {activeSubView === 'addresses' && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                  <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Primary Home Address
-                  </p>
-                  <p className="text-base font-semibold text-slate-900 mt-1">
-                    {selectedPupil.homeAddress || 'Not yet added by pupil'}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Postcode Area: {selectedPupil.postcodeArea || 'Not set'}
-                  </p>
-                </div>
-
-                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                  <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Saved Alternative Pick-up / Drop-off Locations
-                  </p>
-                  {Array.isArray(selectedPupil.savedLocations) &&
-                  selectedPupil.savedLocations.length > 0 ? (
-                    <ul className="mt-2 space-y-2">
-                      {selectedPupil.savedLocations.map((loc, idx) => (
-                        <li
-                          key={loc.id || idx}
-                          className="text-sm text-slate-800 bg-white px-3 py-2 rounded-lg border border-slate-200 flex justify-between items-center gap-2"
-                        >
-                          <span className="font-medium">
-                            {loc.label ? `${loc.label}: ${loc.address}` : loc.address}
-                          </span>
-                          {loc.postcodeArea && (
-                            <span className="text-xs text-slate-500 bg-slate-100 px-2 py-0.5 rounded whitespace-nowrap">
-                              {loc.postcodeArea}
-                            </span>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="text-sm text-slate-500 mt-1">
-                      No alternative locations saved yet.
-                    </p>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* SUB-VIEW 4: DRIVING LICENCE DETAILS & PHYSICAL VERIFICATION */}
-            {activeSubView === 'licence' && (
-              <form
-                onSubmit={handleSaveLicenceDetails}
-                className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h4 className="text-base font-bold text-slate-900">
-                      UK Driving Licence &amp; DVLA Physical Check
-                    </h4>
-                    <p className="text-xs text-slate-500">
-                      Pupils submit their details in Settings; physically check their photocard at
-                      the start of their first lesson and tick Verified below.
-                    </p>
-                  </div>
-                  <span
-                    className={`px-3 py-1 rounded-full text-xs font-bold border ${
-                      licenceVerified
-                        ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
-                        : 'bg-amber-100 text-amber-800 border-amber-200'
-                    }`}
-                  >
-                    {licenceVerified
-                      ? '✓ Physically Verified'
-                      : 'Awaiting Physical Sighting at 1st Lesson'}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      16-Character Driver Number
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={18}
-                      value={licenceNumber}
-                      onChange={(e) => setLicenceNumber(e.target.value.toUpperCase())}
-                      placeholder="e.g. TAYLO905126A99IJ"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono uppercase"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Photocard Expiry Date (4b)
-                    </label>
-                    <CalendarDateInput
-                      value={licenceExpiryDate}
-                      placeholder="Select expiry date..."
-                      allowClear
-                      onChange={(val) => setLicenceExpiryDate(val)}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      DVLA Check Code
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={12}
-                      value={licenceCheckCode}
-                      onChange={(e) => setLicenceCheckCode(e.target.value)}
-                      placeholder="8-character code"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-6 pt-1">
-                  <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={licenceNeedsGlasses}
-                      onChange={(e) => setLicenceNeedsGlasses(e.target.checked)}
-                    />
-                    Glasses / Corrective Lenses Required (Code 01)
-                  </label>
-
-                  <label className="flex items-center gap-2 text-xs font-bold text-emerald-800 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={licenceVerified}
-                      onChange={(e) => setLicenceVerified(e.target.checked)}
-                    />
-                    Physical Photocard Sighted &amp; Verified at 1st Lesson
-                  </label>
-                </div>
-
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
-                >
-                  Save Driving Licence Details
-                </button>
-              </form>
-            )}
-
-            {/* SUB-VIEW 5: SYLLABUS, PROGRESS & TEST DATES */}
-            {activeSubView === 'syllabus' && (
-              <SyllabusFlowchartView
-                currentUser={{ role: 'instructor' }}
-                accounts={accounts}
-                forcedPupilId={selectedPupil.id}
-                onUpdateTopicStatus={onUpdateTopicStatus}
-                onUpdateInstructorNotes={onUpdateInstructorNotes}
-                onUpdatePupilTestDates={onUpdatePupilTestDates}
-              />
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 13. DVSA SYLLABUS & TEST DATES VIEW
+// 13. DVSA SYLLABUS & TEST DATES VIEW (PUPIL SELF-SERVICE & INSTRUCTOR SYNC)
 // ---------------------------------------------------------------------------
 function SyllabusFlowchartView({
   currentUser,
@@ -4681,6 +2488,7 @@ function SyllabusFlowchartView({
   onUpdateTopicStatus,
   onUpdateInstructorNotes,
   onUpdatePupilTestDates,
+  onPupilSubmitTestDates,
 }) {
   const isInstructor = currentUser.role === 'instructor';
   const targetPupil = useMemo(
@@ -4692,20 +2500,45 @@ function SyllabusFlowchartView({
   const [theoryPassedDate, setTheoryPassedDate] = useState(
     targetPupil?.theoryTestPassedDate || ''
   );
+  const [theoryPassedChecked, setTheoryPassedChecked] = useState(
+    Boolean(targetPupil?.theoryTestPassed)
+  );
   const [drivingScheduledDate, setDrivingScheduledDate] = useState(
     targetPupil?.drivingTestScheduledDate || ''
   );
+  const [drivingTestTime, setDrivingTestTime] = useState(
+    targetPupil?.drivingTestTime || '10:14'
+  );
+  const [drivingTestCentre, setDrivingTestCentre] = useState(
+    targetPupil?.drivingTestCentre || DVSA_TEST_CENTRES[0].name
+  );
+  const [drivingPassedChecked, setDrivingPassedChecked] = useState(
+    Boolean(targetPupil?.drivingTestPassed)
+  );
+  const [submittingTests, setSubmittingTests] = useState(false);
 
   useEffect(() => {
     setNotesDraft(targetPupil?.instructorNotes || '');
     setTheoryPassedDate(targetPupil?.theoryTestPassedDate || '');
+    setTheoryPassedChecked(Boolean(targetPupil?.theoryTestPassed));
     setDrivingScheduledDate(targetPupil?.drivingTestScheduledDate || '');
+    setDrivingTestTime(targetPupil?.drivingTestTime || '10:14');
+    setDrivingTestCentre(targetPupil?.drivingTestCentre || DVSA_TEST_CENTRES[0].name);
+    setDrivingPassedChecked(Boolean(targetPupil?.drivingTestPassed));
   }, [
     targetPupil?.id,
     targetPupil?.instructorNotes,
     targetPupil?.theoryTestPassedDate,
+    targetPupil?.theoryTestPassed,
     targetPupil?.drivingTestScheduledDate,
+    targetPupil?.drivingTestTime,
+    targetPupil?.drivingTestCentre,
+    targetPupil?.drivingTestPassed,
   ]);
+
+  const isTheoryLockedForPupil = !isInstructor && Boolean(targetPupil?.theoryTestPassed);
+  const isDrivingLockedForPupil = !isInstructor && Boolean(targetPupil?.drivingTestPassed);
+  const isDrivingUnlocked = isInstructor || Boolean(targetPupil?.theoryTestPassed);
 
   const progressMap = targetPupil?.syllabusProgress || {};
 
@@ -4725,58 +2558,235 @@ function SyllabusFlowchartView({
     onUpdateTopicStatus(targetPupil.id, topicId, STATUS_CYCLE[nextIdx]);
   };
 
+  const handlePupilSaveTheory = async () => {
+    if (!theoryPassedDate || !onPupilSubmitTestDates) return;
+    setSubmittingTests(true);
+    try {
+      await onPupilSubmitTestDates({
+        theoryTestDate: theoryPassedDate,
+        theoryTestPassed: theoryPassedChecked,
+        drivingTestDate: drivingScheduledDate,
+        drivingTestTime,
+        drivingTestCentre,
+        drivingTestPassed: drivingPassedChecked,
+        triggerTestBookingCheck: false,
+      });
+    } finally {
+      setSubmittingTests(false);
+    }
+  };
+
+  const handlePupilSaveDrivingTest = async () => {
+    if (!drivingScheduledDate || !drivingTestTime || !onPupilSubmitTestDates) return;
+    setSubmittingTests(true);
+    try {
+      await onPupilSubmitTestDates({
+        theoryTestDate: theoryPassedDate,
+        theoryTestPassed: theoryPassedChecked,
+        drivingTestDate: drivingScheduledDate,
+        drivingTestTime,
+        drivingTestCentre,
+        drivingTestPassed: drivingPassedChecked,
+        triggerTestBookingCheck: !drivingPassedChecked,
+      });
+    } finally {
+      setSubmittingTests(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+      {/* Theory Test & Practical Driving Test Section */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-6">
         <div>
           <h3 className="text-base font-bold text-slate-900">
-            Theory &amp; Practical Driving Test Dates — {targetPupil?.name}
+            Theory Test &amp; Practical Driving Test — {targetPupil?.name}
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
             {isInstructor
-              ? 'Click the calendar icon inside each box to select the Theory Test pass date and scheduled Driving Test date.'
-              : 'Your recorded DVSA Theory Test pass date and upcoming Driving Test date.'}
+              ? 'View or update this pupil’s Theory Test pass status, Practical Driving Test date, time, and test centre.'
+              : 'Enter your Theory Test date and tick Passed once you pass. Once Theory Test Passed is saved, you can enter your Practical Driving Test date, time, and test centre.'}
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Theory Test — Date Passed
-            </label>
-            {isInstructor ? (
-              <CalendarDateInput
-                value={theoryPassedDate}
-                placeholder="Select Theory Test pass date..."
-                allowClear
-                onChange={(val) => setTheoryPassedDate(val)}
-              />
-            ) : (
-              <div className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-sm font-semibold text-slate-800">
-                {theoryPassedDate ? formatDisplayDate(theoryPassedDate) : 'Not recorded yet'}
-              </div>
+        {/* 1. THEORY TEST BOX */}
+        <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-sm font-bold text-slate-900">1. DVSA Theory Test</h4>
+            {theoryPassedChecked && (
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                ✓ Theory Test Passed {theoryPassedDate ? `(${formatDisplayDate(theoryPassedDate)})` : ''}
+              </span>
             )}
           </div>
 
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Driving Test — Date Scheduled
-            </label>
-            {isInstructor ? (
-              <CalendarDateInput
-                value={drivingScheduledDate}
-                placeholder="Select Driving Test date..."
-                allowClear
-                onChange={(val) => setDrivingScheduledDate(val)}
-              />
-            ) : (
-              <div className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-sm font-semibold text-slate-800">
-                {drivingScheduledDate
-                  ? formatDisplayDate(drivingScheduledDate)
-                  : 'Not scheduled yet'}
-              </div>
-            )}
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+            <div className="sm:col-span-6">
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Theory Test Date
+              </label>
+              {isTheoryLockedForPupil ? (
+                <div className="px-3.5 py-2.5 rounded-xl border border-emerald-200 bg-emerald-50/70 text-sm font-bold text-emerald-900 flex items-center justify-between">
+                  <span>{formatDisplayDate(theoryPassedDate)}</span>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                    Locked (Passed)
+                  </span>
+                </div>
+              ) : (
+                <CalendarDateInput
+                  value={theoryPassedDate}
+                  placeholder="Select Theory Test date..."
+                  allowClear={!theoryPassedChecked}
+                  onChange={(val) => setTheoryPassedDate(val)}
+                />
+              )}
+            </div>
+
+            <div className="sm:col-span-6 pt-0 sm:pt-5">
+              <label
+                className={`flex items-center gap-2.5 text-xs sm:text-sm font-bold ${
+                  isTheoryLockedForPupil
+                    ? 'text-emerald-800 cursor-not-allowed'
+                    : 'text-slate-800 cursor-pointer'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  disabled={isTheoryLockedForPupil || !theoryPassedDate}
+                  checked={theoryPassedChecked}
+                  onChange={(e) => setTheoryPassedChecked(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span>Passed on this date</span>
+              </label>
+            </div>
           </div>
+
+          {!isInstructor && !isTheoryLockedForPupil && (
+            <button
+              type="button"
+              disabled={!theoryPassedDate || submittingTests}
+              onClick={handlePupilSaveTheory}
+              className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold disabled:opacity-40"
+            >
+              {theoryPassedChecked
+                ? 'Save & Lock Theory Test Pass Date'
+                : 'Save Theory Test Date'}
+            </button>
+          )}
+        </div>
+
+        {/* 2. PRACTICAL DRIVING TEST BOX */}
+        <div
+          className={`p-4 rounded-2xl border space-y-3 transition-opacity ${
+            isDrivingUnlocked
+              ? 'bg-slate-50 border-slate-200'
+              : 'bg-slate-100/70 border-slate-200 opacity-65'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-sm font-bold text-slate-900">2. Practical Driving Test</h4>
+            {!isDrivingUnlocked ? (
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                Locked until Theory Test is ticked as Passed
+              </span>
+            ) : drivingPassedChecked ? (
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                ✓ Practical Test Passed!
+              </span>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+            <div className="sm:col-span-4">
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Driving Test Date
+              </label>
+              {!isDrivingUnlocked || isDrivingLockedForPupil ? (
+                <div className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white/70 text-sm font-semibold text-slate-500 flex items-center justify-between">
+                  <span>
+                    {drivingScheduledDate
+                      ? formatDisplayDate(drivingScheduledDate)
+                      : 'Select date...'}
+                  </span>
+                  <span className="text-[10px] font-bold uppercase">Locked</span>
+                </div>
+              ) : (
+                <CalendarDateInput
+                  value={drivingScheduledDate}
+                  minDate={getTodayDateStr()}
+                  placeholder="Select Driving Test date..."
+                  allowClear={!drivingPassedChecked}
+                  onChange={(val) => setDrivingScheduledDate(val)}
+                />
+              )}
+            </div>
+
+            <div className="sm:col-span-3">
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Driving Test Time
+              </label>
+              <input
+                type="time"
+                disabled={!isDrivingUnlocked || isDrivingLockedForPupil}
+                value={drivingTestTime}
+                onChange={(e) => setDrivingTestTime(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm disabled:bg-slate-100 disabled:text-slate-400"
+              />
+            </div>
+
+            <div className="sm:col-span-5">
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                DVSA Driving Test Centre
+              </label>
+              <select
+                disabled={!isDrivingUnlocked || isDrivingLockedForPupil}
+                value={drivingTestCentre}
+                onChange={(e) => setDrivingTestCentre(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm disabled:bg-slate-100 disabled:text-slate-400"
+              >
+                {DVSA_TEST_CENTRES.map((centre) => (
+                  <option key={centre.id} value={centre.name}>
+                    {centre.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="pt-1">
+            <label
+              className={`flex items-center gap-2.5 text-xs sm:text-sm font-bold ${
+                !isDrivingUnlocked || isDrivingLockedForPupil
+                  ? 'text-slate-400 cursor-not-allowed'
+                  : 'text-slate-800 cursor-pointer'
+              }`}
+            >
+              <input
+                type="checkbox"
+                disabled={!isDrivingUnlocked || isDrivingLockedForPupil || !drivingScheduledDate}
+                checked={drivingPassedChecked}
+                onChange={(e) => setDrivingPassedChecked(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>Passed on this date</span>
+            </label>
+          </div>
+
+          {!isInstructor && isDrivingUnlocked && !isDrivingLockedForPupil && (
+            <button
+              type="button"
+              disabled={!drivingScheduledDate || !drivingTestTime || submittingTests}
+              onClick={handlePupilSaveDrivingTest}
+              className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-40"
+            >
+              {submittingTests
+                ? 'Checking Instructor Diary...'
+                : drivingPassedChecked
+                ? 'Save & Lock Practical Test Pass'
+                : 'Submit Driving Test & Check Instructor Availability'}
+            </button>
+          )}
         </div>
 
         {isInstructor && (
@@ -4785,12 +2795,16 @@ function SyllabusFlowchartView({
             onClick={() =>
               onUpdatePupilTestDates(targetPupil.id, {
                 theoryTestPassedDate: theoryPassedDate,
+                theoryTestPassed: theoryPassedChecked,
                 drivingTestScheduledDate: drivingScheduledDate,
+                drivingTestTime,
+                drivingTestCentre,
+                drivingTestPassed: drivingPassedChecked,
               })
             }
             className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
           >
-            Save Test Dates
+            Save Test Details
           </button>
         )}
       </div>
