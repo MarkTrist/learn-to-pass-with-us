@@ -398,19 +398,23 @@ const parseIcsTextToEvents = (icsText) => {
       current = {};
     } else if (line.startsWith('END:VEVENT') && current) {
       if (current.start) {
-        const endInfo = current.end || {
-          date: current.start.date,
-          minutes: current.start.allDay ? 23 * 60 + 59 : current.start.minutes + 60,
-          allDay: current.start.allDay,
-        };
-        events.push({
-          id: current.uid || `rota_${events.length}_${current.start.date}_${current.start.minutes}`,
-          title: current.summary || 'Work Shift (Rota)',
-          date: current.start.date,
-          startMinutes: current.start.allDay ? 0 : current.start.minutes,
-          endMinutes: endInfo.allDay ? 23 * 60 + 59 : endInfo.minutes,
-          allDay: Boolean(current.start.allDay),
-        });
+        const cleanTitle = (current.summary || 'Work Shift (Rota)').trim();
+        const isRestDay = /\brest\s*day\b/i.test(cleanTitle);
+        if (!isRestDay) {
+          const endInfo = current.end || {
+            date: current.start.date,
+            minutes: current.start.allDay ? 23 * 60 + 59 : current.start.minutes + 60,
+            allDay: current.start.allDay,
+          };
+          events.push({
+            id: current.uid || `rota_${events.length}_${current.start.date}_${current.start.minutes}`,
+            title: cleanTitle,
+            date: current.start.date,
+            startMinutes: current.start.allDay ? 0 : current.start.minutes,
+            endMinutes: endInfo.allDay ? 23 * 60 + 59 : endInfo.minutes,
+            allDay: Boolean(current.start.allDay),
+          });
+        }
       }
       current = null;
     } else if (current) {
@@ -489,9 +493,13 @@ const computeSlotAvailability = ({
       });
     });
 
-  // 3. Work rota shifts (1 hour before and 1 hour after each shift)
+  // 3. Work rota shifts (1 hour before and 1 hour after each shift, ignoring REST DAY)
   rotaEvents
-    .filter((r) => normalizeDateStr(r.date) === targetDate)
+    .filter(
+      (r) =>
+        normalizeDateStr(r.date) === targetDate &&
+        !/\brest\s*day\b/i.test(String(r.title || ''))
+    )
     .forEach((r) => {
       const startWithBuffer = r.allDay ? 0 : Math.max(0, (Number(r.startMinutes) || 0) - 60);
       const endWithBuffer = r.allDay ? 24 * 60 : Math.min(24 * 60, (Number(r.endMinutes) || 0) + 60);
@@ -4111,7 +4119,12 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
   );
 
   const dayRota = useMemo(
-    () => rotaEvents.filter((r) => normalizeDateStr(r.date) === normalizeDateStr(selectedDate)),
+    () =>
+      rotaEvents.filter(
+        (r) =>
+          normalizeDateStr(r.date) === normalizeDateStr(selectedDate) &&
+          !/\brest\s*day\b/i.test(String(r.title || ''))
+      ),
     [rotaEvents, selectedDate]
   );
 
@@ -5457,18 +5470,23 @@ function AccountAndCalendarSettingsView({
   var now = new Date();
   var future = new Date(now.getTime() + 60 * 24 * 60 * 60 * 1000);
   var events = cal.getEvents(now, future);
-  events.forEach(function(ev, idx) {
+  var slotIdx = 0;
+  events.forEach(function(ev) {
+    var title = (ev.getTitle() || "Work Shift").trim();
+    if (/\\brest\\s*day\\b/i.test(title)) {
+      return; // Ignore REST DAY events so ADI lessons remain bookable
+    }
     var start = ev.getStartTime();
     var end = ev.getEndTime();
     var dateStr = Utilities.formatDate(start, Session.getScriptTimeZone(), "yyyy-MM-dd");
     var startMins = start.getHours() * 60 + start.getMinutes();
     var endMins = end.getHours() * 60 + end.getMinutes();
-    var docId = "gcal_" + dateStr + "_" + idx;
+    var docId = "gcal_" + dateStr + "_" + slotIdx++;
     var url = "https://firestore.googleapis.com/v1/projects/" + projectId + "/databases/(default)/documents/rotaEvents/" + docId;
     var payload = {
       fields: {
         id: { stringValue: docId },
-        title: { stringValue: ev.getTitle() || "Work Shift" },
+        title: { stringValue: title },
         date: { stringValue: dateStr },
         startMinutes: { integerValue: String(startMins) },
         endMinutes: { integerValue: String(endMins) },
