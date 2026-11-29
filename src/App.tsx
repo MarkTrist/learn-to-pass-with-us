@@ -5187,7 +5187,15 @@ function AccountAndCalendarSettingsView({
     if (!rotaUrl.trim()) return;
     setSyncingRota(true);
     setRotaError('');
-    const normalizedUrl = rotaUrl.trim().replace(/^webcal:\/\//i, 'https://');
+    let rawInput = rotaUrl.trim().replace(/^webcal:\/\//i, 'https://');
+
+    // If user pasted a Google Calendar ID (e.g. xxx@import.calendar.google.com), convert it automatically to Google's .ics URL
+    if (!rawInput.startsWith('http') && rawInput.includes('@')) {
+      rawInput = `https://calendar.google.com/calendar/ical/${encodeURIComponent(rawInput)}/public/basic.ics`;
+      setRotaUrl(rawInput);
+    }
+
+    const normalizedUrl = rawInput;
 
     const proxies = [
       (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
