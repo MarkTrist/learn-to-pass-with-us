@@ -1884,6 +1884,11 @@ export default function App() {
     setActiveTab('messages');
   };
 
+  const unreadMessagesCount = useMemo(() => {
+    if (!currentUser) return 0;
+    return messages.filter((m) => m.recipientId === currentUser.id && m.read === false).length;
+  }, [messages, currentUser]);
+
   if (!currentUser) {
     return (
       <AuthScreen
@@ -1897,12 +1902,6 @@ export default function App() {
 
   const isInstructor = currentUser.role === 'instructor';
   const mustAcceptTerms = !isInstructor && justSignedUp && currentUser.termsAccepted === false;
-
-  const unreadMessagesCount = useMemo(
-    () =>
-      messages.filter((m) => m.recipientId === currentUser.id && m.read === false).length,
-    [messages, currentUser.id]
-  );
 
   const navItems = isInstructor
     ? [
