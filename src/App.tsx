@@ -969,8 +969,15 @@ export default function App() {
 
   const unreadMessagesCount = useMemo(() => {
     if (!currentUser) return 0;
-    return messages.filter((m) => m.toId === currentUser.id && !m.read).length;
-  }, [messages, currentUser]);
+    const validSenderIds = new Set(
+      accounts
+        .filter((a) => (isInstructor ? a.role === 'pupil' : a.role === 'instructor'))
+        .map((a) => a.id)
+    );
+    return messages.filter(
+      (m) => m.toId === currentUser.id && !m.read && validSenderIds.has(m.fromId)
+    ).length;
+  }, [messages, currentUser, accounts, isInstructor]);
 
   // ============================================================================
   // EMAILJS HELPER (SUPPORTS MULTIPLE SERVICES WITH AUTOMATIC FAILOVER)
@@ -1082,8 +1089,16 @@ export default function App() {
 
   const handleMarkThreadAsRead = async (contactId) => {
     if (!currentUser) return;
+    const validSenderIds = new Set(
+      accounts
+        .filter((a) => (isInstructor ? a.role === 'pupil' : a.role === 'instructor'))
+        .map((a) => a.id)
+    );
     const unreadInThread = messages.filter(
-      (m) => m.toId === currentUser.id && m.fromId === contactId && !m.read
+      (m) =>
+        m.toId === currentUser.id &&
+        !m.read &&
+        (m.fromId === contactId || !validSenderIds.has(m.fromId))
     );
     if (unreadInThread.length === 0) return;
 
