@@ -1473,44 +1473,34 @@ export default function App() {
     const isDeletingSelf = currentUser && currentUser.id === accountId;
     const instructorAccount = accounts.find((a) => a.role === 'instructor');
 
-    // 1. If a pupil account is deleted: cancel/free up all upcoming lessons & notify remaining pupils
+    // 1. If a pupil account is deleted: remove ALL their lessons (booked, completed, cancelled) & notify remaining pupils
     if (targetAccount.role === 'pupil') {
-      const pupilUpcomingLessons = lessons.filter(
-        (l) =>
-          l.pupilId === accountId &&
-          !l.delivered &&
-          (l.status === 'confirmed' || l.status === 'pending')
+      const allPupilLessons = lessons.filter((l) => l.pupilId === accountId);
+      const freedUpcomingLessons = allPupilLessons.filter(
+        (l) => !l.delivered && (l.status === 'confirmed' || l.status === 'pending')
       );
 
-      if (pupilUpcomingLessons.length > 0) {
+      if (allPupilLessons.length > 0) {
         if (hasRealFirebaseConfig && dbInstance) {
-          for (const lesson of pupilUpcomingLessons) {
-            await updateDoc(doc(dbInstance, 'lessons', lesson.id), {
-              status: 'cancelled',
-              cancelledBy: 'account_deleted',
-            });
+          for (const lesson of allPupilLessons) {
+            await deleteDoc(doc(dbInstance, 'lessons', lesson.id));
           }
         } else {
-          const lessonIds = new Set(pupilUpcomingLessons.map((l) => l.id));
-          setLessons((prev) =>
-            prev.map((l) =>
-              lessonIds.has(l.id)
-                ? { ...l, status: 'cancelled', cancelledBy: 'account_deleted' }
-                : l
-            )
-          );
+          setLessons((prev) => prev.filter((l) => l.pupilId !== accountId));
         }
+      }
 
+      if (freedUpcomingLessons.length > 0) {
         const remainingPupils = accounts.filter(
           (a) => a.role === 'pupil' && a.id !== accountId
         );
-        const freedSummary = pupilUpcomingLessons
+        const freedSummary = freedUpcomingLessons
           .slice(0, 5)
           .map((l) => `${formatDisplayDate(l.date)} at ${l.startTime}`)
           .join(', ');
         const availabilityAlert = `New Lesson Availability: Some lesson slots have just become available in the booking diary (${freedSummary}${
-          pupilUpcomingLessons.length > 5
-            ? ` + ${pupilUpcomingLessons.length - 5} more`
+          freedUpcomingLessons.length > 5
+            ? ` + ${freedUpcomingLessons.length - 5} more`
             : ''
         }). Open your Lessons tab to book one now!`;
 
@@ -5300,12 +5290,12 @@ function AccountAndCalendarSettingsView({
             {deleteTargetAccount.role === 'pupil' ? (
               <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-900 space-y-1.5">
                 <p className="font-bold">
-                  All upcoming lessons booked for this pupil will be cancelled immediately.
+                  All lessons for this pupil (booked, completed, and cancelled) will be permanently
+                  removed.
                 </p>
                 <p>
-                  Those freed-up lesson slots will be reopened in the diary, and remaining pupils
-                  will receive an automatic message letting them know new slots have become
-                  available.
+                  All of their diary slots will be freed up immediately, and remaining pupils will
+                  receive an automatic message letting them know new slots have become available.
                 </p>
               </div>
             ) : (
