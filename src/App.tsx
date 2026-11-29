@@ -2663,10 +2663,10 @@ export default function App() {
           <AccountAndCalendarSettingsView
             isInstructor={isInstructor}
             currentUser={currentUser}
-            accounts={accounts}
-            settings={schoolSettings}
-            unavailability={unavailability}
-            rotaEvents={rotaEvents}
+            accounts={accounts || []}
+            settings={{ ...DEFAULT_SCHOOL_SETTINGS, ...(schoolSettings || {}) }}
+            unavailability={unavailability || []}
+            rotaEvents={rotaEvents || []}
             savedBiometric={savedBiometric}
             onRegisterBiometric={() => handleRegisterBiometric(currentUser)}
             onRemoveBiometric={() => {
@@ -5546,10 +5546,10 @@ function MessagesView({
 function AccountAndCalendarSettingsView({
   isInstructor,
   currentUser,
-  accounts,
-  settings,
-  unavailability,
-  rotaEvents,
+  accounts = [],
+  settings = DEFAULT_SCHOOL_SETTINGS,
+  unavailability = [],
+  rotaEvents = [],
   savedBiometric,
   onRegisterBiometric,
   onRemoveBiometric,
@@ -5563,6 +5563,16 @@ function AccountAndCalendarSettingsView({
   onSyncRotaFromText,
   showToast,
 }) {
+  if (!currentUser) {
+    return (
+      <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500 text-sm">
+        Please sign in to view and manage your account settings.
+      </div>
+    );
+  }
+
+  const safeSettings = { ...DEFAULT_SCHOOL_SETTINGS, ...(settings || {}) };
+
   // Pupil Driving Licence & Saved Locations State
   const [licenceNumber, setLicenceNumber] = useState(currentUser.licenceNumber || '');
   const [licenceExpiry, setLicenceExpiry] = useState(currentUser.licenceExpiry || '');
@@ -5575,26 +5585,30 @@ function AccountAndCalendarSettingsView({
   const [newLocArea, setNewLocArea] = useState(currentUser.postcodeArea || 'PO19');
 
   // Instructor Settings Draft
-  const [localSettings, setLocalSettings] = useState(settings);
-  const [termsDraft, setTermsDraft] = useState(settings.termsAndConditions || DEFAULT_TERMS_TEXT);
-  const [rotaUrl, setRotaUrl] = useState(settings.rotaUrl || '');
+  const [localSettings, setLocalSettings] = useState(safeSettings);
+  const [termsDraft, setTermsDraft] = useState(
+    safeSettings.termsAndConditions || DEFAULT_TERMS_TEXT
+  );
+  const [rotaUrl, setRotaUrl] = useState(safeSettings.rotaUrl || '');
   const [showAppsScriptHelper, setShowAppsScriptHelper] = useState(false);
 
   // Multiple EmailJS Services Draft State
   const [emailServicesDraft, setEmailServicesDraft] = useState(() => {
-    const existing = Array.isArray(settings.emailjsServices) ? [...settings.emailjsServices] : [];
+    const existing = Array.isArray(safeSettings.emailjsServices)
+      ? [...safeSettings.emailjsServices]
+      : [];
     if (
-      settings.emailjsServiceId &&
-      settings.emailjsTemplateId &&
-      settings.emailjsPublicKey &&
-      !existing.some((s) => s.serviceId === settings.emailjsServiceId)
+      safeSettings.emailjsServiceId &&
+      safeSettings.emailjsTemplateId &&
+      safeSettings.emailjsPublicKey &&
+      !existing.some((s) => s.serviceId === safeSettings.emailjsServiceId)
     ) {
       existing.unshift({
         id: 'primary_legacy',
         label: 'Primary EmailJS Service',
-        serviceId: settings.emailjsServiceId,
-        templateId: settings.emailjsTemplateId,
-        publicKey: settings.emailjsPublicKey,
+        serviceId: safeSettings.emailjsServiceId,
+        templateId: safeSettings.emailjsTemplateId,
+        publicKey: safeSettings.emailjsPublicKey,
       });
     }
     return existing;
@@ -5634,22 +5648,32 @@ function AccountAndCalendarSettingsView({
   const [deleteTarget, setDeleteTarget] = useState(null);
 
   useEffect(() => {
-    setLocalSettings(settings);
-    setTermsDraft(settings.termsAndConditions || DEFAULT_TERMS_TEXT);
-    setRotaUrl(settings.rotaUrl || '');
-    const existing = Array.isArray(settings.emailjsServices) ? [...settings.emailjsServices] : [];
+    setLicenceNumber(currentUser.licenceNumber || '');
+    setLicenceExpiry(currentUser.licenceExpiry || '');
+    setDvlaCheckCode(currentUser.dvlaCheckCode || '');
+    setGlassesRequired(Boolean(currentUser.glassesRequired));
+    setMyPinDraft(currentUser.pupilPin || '');
+    setNewLocArea(currentUser.postcodeArea || 'PO19');
+  }, [currentUser?.id]);
+
+  useEffect(() => {
+    const merged = { ...DEFAULT_SCHOOL_SETTINGS, ...(settings || {}) };
+    setLocalSettings(merged);
+    setTermsDraft(merged.termsAndConditions || DEFAULT_TERMS_TEXT);
+    setRotaUrl(merged.rotaUrl || '');
+    const existing = Array.isArray(merged.emailjsServices) ? [...merged.emailjsServices] : [];
     if (
-      settings.emailjsServiceId &&
-      settings.emailjsTemplateId &&
-      settings.emailjsPublicKey &&
-      !existing.some((s) => s.serviceId === settings.emailjsServiceId)
+      merged.emailjsServiceId &&
+      merged.emailjsTemplateId &&
+      merged.emailjsPublicKey &&
+      !existing.some((s) => s.serviceId === merged.emailjsServiceId)
     ) {
       existing.unshift({
         id: 'primary_legacy',
         label: 'Primary EmailJS Service',
-        serviceId: settings.emailjsServiceId,
-        templateId: settings.emailjsTemplateId,
-        publicKey: settings.emailjsPublicKey,
+        serviceId: merged.emailjsServiceId,
+        templateId: merged.emailjsTemplateId,
+        publicKey: merged.emailjsPublicKey,
       });
     }
     setEmailServicesDraft(existing);
