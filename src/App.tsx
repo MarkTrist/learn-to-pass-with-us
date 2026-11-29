@@ -266,13 +266,15 @@ const DEFAULT_TERMS_TEXT = `LEARN TO PASS WITH US — PUPIL TERMS & CONDITIONS
 • You must hold a valid UK Provisional (or Full) Driving Licence and bring your physical photocard to your first lesson.
 • You must be able to read a standard UK number plate from 20 metres (with glasses or contact lenses if worn).
 
-2. Lesson Bookings, Punctuality & Cancellations
+2. Lesson Bookings, Punctuality & 48-Hour Cancellation Policy
 • Lessons may be booked directly via the portal subject to instructor availability and a maximum 30-minute travel radius between consecutive lessons.
-• A minimum of 48 hours' notice is required to cancel or reschedule a lesson without charge. Lessons cancelled with less than 48 hours' notice may be charged in full at the instructor's discretion.
+• A minimum of 48 hours' notice is required to cancel or reschedule a lesson without charge.
+• Any lesson cancelled with less than 48 hours' notice remains chargeable in full. If the lesson was paid online at booking, the fee is retained. If the lesson was not paid online at booking, it is assumed the lesson was to be paid by cash—in which case payment for the cancelled lesson will be expected at the start of your next lesson alongside that lesson's fee (effectively paying for 2 lessons).
 • Your instructor will wait up to 15 minutes from the scheduled start time before marking the lesson as a late cancellation.
 
 3. Payments & Block Bookings
-• Lesson fees are payable prior to or at the start of each lesson unless a 10-lesson block booking has been agreed.
+• Pupils may choose to pay online by card/Apple Pay/Google Pay at the time of booking, or pay by cash at the start of the lesson.
+• Any lesson not paid online at the time of booking is assumed to be paid by cash at the start of the lesson.
 • Block booking hours remain valid for 6 months from the date of purchase.
 
 4. Practical Driving Test Use of School Car
@@ -297,6 +299,10 @@ const DEFAULT_SCHOOL_SETTINGS = {
   emailjsTemplateId: '',
   emailjsPublicKey: '',
   emailjsServices: [],
+  stripePaymentLink1hr: '',
+  stripePaymentLink1_5hr: '',
+  stripePaymentLink2hr: '',
+  stripePaymentLinkBlock10: '',
   termsAndConditions: DEFAULT_TERMS_TEXT,
 };
 
@@ -685,6 +691,15 @@ const calculateLessonPrice = (lesson, rates) => {
   return Number(((mins / 60) * rates.rate1hr).toFixed(2));
 };
 
+const getHoursUntilLesson = (lesson) => {
+  const dateStr = normalizeDateStr(lesson?.date);
+  if (!dateStr) return 999;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const [hh, mm] = String(lesson?.startTime || '09:00').split(':').map(Number);
+  const startDt = new Date(y, (m || 1) - 1, d, hh || 0, mm || 0);
+  return (startDt.getTime() - Date.now()) / (1000 * 60 * 60);
+};
+
 const generateUniquePupilPin = (existingAccounts = []) => {
   const usedPins = new Set(
     existingAccounts.map((a) => String(a.pupilPin || '')).filter(Boolean)
@@ -972,12 +987,51 @@ export default function App() {
   useEffect(() => saveLocal(LOCAL_STORAGE_KEYS.SETTINGS, schoolSettings), [schoolSettings]);
   useEffect(() => saveLocal(LOCAL_STORAGE_KEYS.SESSION_USER_ID, sessionUserId), [sessionUserId]);
 
-  // URL parameter check (?tab=messages)
+  // URL parameter check (?tab=messages or Stripe return ?payment=success / ?payment=cancelled)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const requestedTab = params.get('tab');
     if (requestedTab && ['dashboard', 'diary', 'pupils', 'progress', 'messages', 'settings'].includes(requestedTab)) {
       setActiveTab(requestedTab);
+    }
+
+    const paymentStatus = params.get('payment');
+    const paidLessonIdsParam = params.get('lessonIds');
+    if (paymentStatus === 'success' && paidLessonIdsParam) {
+      const ids = paidLessonIdsParam.split(',').filter(Boolean);
+      const markPaid = async () => {
+        for (const id of ids) {
+          if (hasRealFirebaseConfig && dbInstance) {
+            await updateDoc(doc(dbInstance, 'lessons', id), {
+              paymentMethod: 'online',
+              paymentStatus: 'paid_online',
+              paidAt: new Date().toISOString(),
+            });
+          } else {
+            setLessons((prev) =>
+              prev.map((l) =>
+                l.id === id
+                  ? {
+                      ...l,
+                      paymentMethod: 'online',
+                      paymentStatus: 'paid_online',
+                      paidAt: new Date().toISOString(),
+                    }
+                  : l
+              )
+            );
+          }
+        }
+        showToast('Online card payment confirmed! Your lesson is paid and booked.');
+        window.history.replaceState({}, '', window.location.pathname);
+      };
+      markPaid();
+    } else if (paymentStatus === 'cancelled') {
+      showToast(
+        'Online checkout was not completed—your booking has been kept as Pay Cash on Lesson.',
+        'error'
+      );
+      window.history.replaceState({}, '', window.location.pathname);
     }
   }, []);
 
@@ -1488,18 +1542,26 @@ export default function App() {
     showToast('Terms & Conditions accepted. Welcome!');
   };
 
-  // Instant lesson booking (single, repeat, or 10-lesson block)
-  const handleCreateBookingRequest = async (bookingItems) => {
+  // Instant lesson booking (single, repeat, or 10-lesson block) with Online vs Cash choice
+  const handleCreateBookingRequest = async (bookingItems, paymentMethod = 'cash') => {
     const items = Array.isArray(bookingItems) ? bookingItems : [bookingItems];
     if (items.length === 0) return;
 
     const pupil = accounts.find((a) => a.id === items[0].pupilId) || currentUser;
+    const pupilRates = getPupilEffectiveRates(pupil || {}, schoolSettings);
     let totalAddedHours = 0;
+    let totalAmount = 0;
+    const createdLessons = [];
 
     for (const item of items) {
       const lessonId = `les_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const durMins = Number(item.durationMinutes) || 60;
+      const itemPrice = calculateLessonPrice(
+        { durationMinutes: durMins, isBlock10: Boolean(item.isBlock10) },
+        pupilRates
+      );
       totalAddedHours += durMins / 60;
+      totalAmount += itemPrice;
 
       const newLesson = {
         id: lessonId,
@@ -1508,6 +1570,9 @@ export default function App() {
         date: normalizeDateStr(item.date),
         startTime: item.startTime,
         durationMinutes: durMins,
+        price: itemPrice,
+        paymentMethod: paymentMethod === 'online' ? 'online' : 'cash',
+        paymentStatus: paymentMethod === 'online' ? 'pending_online' : 'cash_due',
         pickupAddress: item.pickupAddress || pupil?.address || 'Home Address',
         pickupArea: item.pickupArea || pupil?.postcodeArea || 'PO19',
         dropoffAddress: item.dropoffAddress || pupil?.address || 'Home Address',
@@ -1518,6 +1583,8 @@ export default function App() {
         instructorNote: '',
         createdAt: new Date().toISOString(),
       };
+
+      createdLessons.push(newLesson);
 
       if (hasRealFirebaseConfig && dbInstance) {
         await setDoc(doc(dbInstance, 'lessons', lessonId), newLesson);
@@ -1531,10 +1598,65 @@ export default function App() {
       await persistAccountUpdate(pupil.id, { hoursBooked: updatedBooked });
     }
 
+    if (paymentMethod === 'online') {
+      const lessonIdsCsv = createdLessons.map((l) => l.id).join(',');
+      try {
+        const res = await fetch('/api/create-checkout-session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lessonIds: lessonIdsCsv,
+            pupilName: pupil?.name || 'Pupil',
+            pupilEmail: pupil?.email || '',
+            description:
+              createdLessons.length === 1
+                ? `Driving Lesson (${createdLessons[0].durationMinutes} mins) — ${formatDisplayDate(
+                    createdLessons[0].date
+                  )} at ${createdLessons[0].startTime}`
+                : `${createdLessons.length} Driving Lessons — Learn To Pass With Us`,
+            amountPence: Math.round(totalAmount * 100),
+            originUrl: window.location.origin,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.url) {
+            window.location.href = data.url;
+            return;
+          }
+        }
+      } catch (err) {
+        console.warn('Stripe API checkout session unavailable, checking fallback Payment Links:', err);
+      }
+
+      // Fallback to static Stripe Payment Links configured in Instructor Settings if API key isn't set yet
+      const isBlock = Boolean(items[0]?.isBlock10);
+      const dur = Number(items[0]?.durationMinutes) || 60;
+      const fallbackLink = isBlock
+        ? schoolSettings.stripePaymentLinkBlock10
+        : dur === 120
+        ? schoolSettings.stripePaymentLink2hr
+        : dur === 90
+        ? schoolSettings.stripePaymentLink1_5hr
+        : schoolSettings.stripePaymentLink1hr;
+
+      if (fallbackLink && createdLessons.length === 1) {
+        window.open(fallbackLink, '_blank', 'noopener,noreferrer');
+        showToast('Lesson booked! Complete your payment in the Stripe tab that opened.');
+        return;
+      }
+
+      showToast(
+        'Stripe checkout is not yet active—your slot is reserved as Cash Due on Lesson until Stripe is connected.',
+        'error'
+      );
+      return;
+    }
+
     showToast(
       items.length === 1
-        ? `Lesson booked for ${formatDisplayDate(items[0].date)} at ${items[0].startTime}!`
-        : `${items.length} lessons booked successfully!`
+        ? `Lesson booked (Pay Cash on Lesson) for ${formatDisplayDate(items[0].date)} at ${items[0].startTime}!`
+        : `${items.length} lessons booked (Pay Cash on Lesson)!`
     );
   };
 
@@ -1599,23 +1721,41 @@ export default function App() {
   };
 
   const handleCancelLesson = async (lesson, cancelledByRole = 'pupil') => {
+    const hoursUntil = getHoursUntilLesson(lesson);
+    const isLateCancellation = cancelledByRole === 'pupil' && hoursUntil < 48;
+    const pupil = accounts.find((a) => a.id === lesson.pupilId);
+    const pupilRates = getPupilEffectiveRates(pupil || {}, schoolSettings);
+    const feeAmount =
+      lesson.price !== undefined && lesson.price !== null
+        ? Number(lesson.price)
+        : calculateLessonPrice(lesson, pupilRates);
+
+    const wasPaidOnline = lesson.paymentStatus === 'paid_online';
+    const nextPaymentStatus = isLateCancellation
+      ? wasPaidOnline
+        ? 'late_cancel_paid_retained'
+        : 'late_cancel_cash_owed'
+      : wasPaidOnline
+      ? 'refund_or_credit_due'
+      : 'cancelled_no_fee';
+
+    const cancelUpdates = {
+      status: 'cancelled',
+      cancelledBy: cancelledByRole,
+      cancelledAt: new Date().toISOString(),
+      lateCancellation: isLateCancellation,
+      lateCancellationFee: isLateCancellation ? feeAmount : 0,
+      paymentStatus: nextPaymentStatus,
+    };
+
     if (hasRealFirebaseConfig && dbInstance) {
-      await updateDoc(doc(dbInstance, 'lessons', lesson.id), {
-        status: 'cancelled',
-        cancelledBy: cancelledByRole,
-        cancelledAt: new Date().toISOString(),
-      });
+      await updateDoc(doc(dbInstance, 'lessons', lesson.id), cancelUpdates);
     } else {
       setLessons((prev) =>
-        prev.map((l) =>
-          l.id === lesson.id
-            ? { ...l, status: 'cancelled', cancelledBy: cancelledByRole }
-            : l
-        )
+        prev.map((l) => (l.id === lesson.id ? { ...l, ...cancelUpdates } : l))
       );
     }
 
-    const pupil = accounts.find((a) => a.id === lesson.pupilId);
     if (pupil) {
       const hrs = (Number(lesson.durationMinutes) || 60) / 60;
       const nextBooked = Math.max(0, Number(((pupil.hoursBooked || 0) - hrs).toFixed(2)));
@@ -1626,7 +1766,51 @@ export default function App() {
       });
     }
 
-    showToast('Lesson cancelled and slot reopened.');
+    if (isLateCancellation) {
+      const instructor = accounts.find((a) => a.role === 'instructor');
+      if (instructor && pupil) {
+        await handleSendMessage({
+          fromId: pupil.id,
+          fromName: pupil.name,
+          toId: instructor.id,
+          text: `⚠️ Late Cancellation (< 48 hrs): ${pupil.name} cancelled their lesson on ${formatDisplayDate(
+            lesson.date
+          )} at ${lesson.startTime} (£${feeAmount.toFixed(2)}). ${
+            wasPaidOnline
+              ? 'Already paid online (fee retained).'
+              : 'Booked as cash—payment for this cancelled lesson is due at the start of their next lesson (2 lessons total).'
+          }`,
+        });
+      }
+      showToast(
+        wasPaidOnline
+          ? 'Lesson cancelled within 48 hours. Your online payment has been retained per our Terms & Conditions.'
+          : `Lesson cancelled within 48 hours. £${feeAmount.toFixed(
+              2
+            )} is due in cash at the start of your next lesson (effectively 2 lessons).`,
+        'error'
+      );
+    } else {
+      showToast('Lesson cancelled (more than 48 hours’ notice) and slot reopened.');
+    }
+  };
+
+  const handleUpdateLessonPaymentStatus = async (lesson, newPaymentStatus) => {
+    const updates = {
+      paymentStatus: newPaymentStatus,
+      paidAt:
+        newPaymentStatus === 'paid_cash' || newPaymentStatus === 'paid_online'
+          ? new Date().toISOString()
+          : null,
+    };
+    if (hasRealFirebaseConfig && dbInstance) {
+      await updateDoc(doc(dbInstance, 'lessons', lesson.id), updates);
+    } else {
+      setLessons((prev) =>
+        prev.map((l) => (l.id === lesson.id ? { ...l, ...updates } : l))
+      );
+    }
+    showToast('Lesson payment status updated!');
   };
 
   const handleMarkLessonDelivered = async (lesson, noteText = '') => {
@@ -2562,7 +2746,9 @@ export default function App() {
           <InstructorDashboardView
             lessons={lessons}
             accounts={accounts}
+            settings={schoolSettings}
             onMarkLessonDelivered={handleMarkLessonDelivered}
+            onUpdateLessonPaymentStatus={handleUpdateLessonPaymentStatus}
             onCancelLesson={(lesson) => handleCancelLesson(lesson, 'instructor')}
             onDecidePendingTestLesson={handleDecidePendingTestLesson}
           />
@@ -2614,6 +2800,7 @@ export default function App() {
             lessons={lessons}
             settings={schoolSettings}
             onUpdateAccount={persistAccountUpdate}
+            onUpdateLessonPaymentStatus={handleUpdateLessonPaymentStatus}
             onDeleteAccount={handleDeleteAccount}
             onAddManualLesson={async (newLesson) => {
               const lessonId = `les_man_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -2745,7 +2932,9 @@ export default function App() {
 function InstructorDashboardView({
   lessons,
   accounts,
+  settings,
   onMarkLessonDelivered,
+  onUpdateLessonPaymentStatus,
   onCancelLesson,
   onDecidePendingTestLesson,
 }) {
@@ -2782,6 +2971,14 @@ function InstructorDashboardView({
     [activeLessons]
   );
 
+  const unpaidLateFees = useMemo(
+    () =>
+      activeLessons.filter(
+        (l) => l.status === 'cancelled' && l.paymentStatus === 'late_cancel_cash_owed'
+      ),
+    [activeLessons]
+  );
+
   return (
     <div className="space-y-6">
       {/* KPI Cards */}
@@ -2811,6 +3008,62 @@ function InstructorDashboardView({
           </div>
         </div>
       </div>
+
+      {/* Outstanding <48hr Late Cancellation Cash Fees Alert */}
+      {unpaidLateFees.length > 0 && (
+        <div className="bg-red-50 rounded-2xl border border-red-200 p-5 space-y-3">
+          <div className="flex items-center gap-2 text-red-900 font-extrabold text-base">
+            <DollarSign className="w-5 h-5 text-red-600" />
+            <span>
+              Unpaid Late Cancellation Fees Due at Next Lesson ({unpaidLateFees.length})
+            </span>
+          </div>
+          <div className="space-y-2.5">
+            {unpaidLateFees.map((feeLesson) => {
+              const pupilObj = accounts.find((a) => a.id === feeLesson.pupilId);
+              const rates = getPupilEffectiveRates(pupilObj || {}, settings);
+              const amt = Number(
+                feeLesson.lateCancellationFee ?? calculateLessonPrice(feeLesson, rates)
+              );
+              return (
+                <div
+                  key={feeLesson.id}
+                  className="bg-white rounded-xl border border-red-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="text-sm font-extrabold text-slate-900">
+                      {feeLesson.pupilName} — £{amt.toFixed(2)} Owed
+                    </div>
+                    <div className="text-xs text-slate-600">
+                      Cancelled &lt;48h before {formatDisplayDate(feeLesson.date)} at{' '}
+                      {feeLesson.startTime} ({feeLesson.durationMinutes} mins). Collect in cash at
+                      start of next lesson (2 lessons total).
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onUpdateLessonPaymentStatus(feeLesson, 'paid_cash')}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                    >
+                      Mark Cash Collected
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateLessonPaymentStatus(feeLesson, 'late_cancel_waived')
+                      }
+                      className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-bold"
+                    >
+                      Waive Fee
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Pending Practical Test & Custom Slot Approvals */}
       {pendingRequests.length > 0 && (
@@ -2882,58 +3135,100 @@ function InstructorDashboardView({
           </div>
         ) : (
           <div className="space-y-3">
-            {upcomingBooked.map((lesson) => (
-              <div
-                key={lesson.id}
-                className="rounded-2xl border border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:border-blue-300 transition"
-              >
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-extrabold text-slate-900 text-base">
-                      {lesson.pupilName}
-                    </span>
-                    <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
-                      {formatDisplayDate(lesson.date)} at {lesson.startTime} ({lesson.durationMinutes} mins)
-                    </span>
-                    {lesson.isBlock10 && (
-                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700">
-                        10-Lesson Block
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-xs text-slate-600">
-                    <strong>Pick-up:</strong> {lesson.pickupAddress} ({lesson.pickupArea}) •{' '}
-                    <strong>Drop-off:</strong> {lesson.dropoffAddress} ({lesson.dropoffArea})
-                  </div>
-                </div>
+            {upcomingBooked.map((lesson) => {
+              const pupilObj = accounts.find((a) => a.id === lesson.pupilId);
+              const pupilRates = getPupilEffectiveRates(pupilObj || {}, settings);
+              const lessonPrice =
+                lesson.price !== undefined
+                  ? Number(lesson.price)
+                  : calculateLessonPrice(lesson, pupilRates);
+              const pupilOwedLateCount = unpaidLateFees.filter(
+                (f) => f.pupilId === lesson.pupilId
+              ).length;
+              const isPaid =
+                lesson.paymentStatus === 'paid_online' || lesson.paymentStatus === 'paid_cash';
 
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <input
-                    type="text"
-                    value={noteDrafts[lesson.id] || ''}
-                    onChange={(e) =>
-                      setNoteDrafts((prev) => ({ ...prev, [lesson.id]: e.target.value }))
-                    }
-                    placeholder="Optional lesson notes for pupil..."
-                    className="px-3 py-2 rounded-xl border border-slate-300 text-xs outline-none focus:border-blue-500 min-w-[200px]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => onMarkLessonDelivered(lesson, noteDrafts[lesson.id] || '')}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
-                  >
-                    <CheckCircle2 className="w-4 h-4" /> Mark Delivered
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onCancelLesson(lesson)}
-                    className="px-3 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold"
-                  >
-                    Cancel
-                  </button>
+              return (
+                <div
+                  key={lesson.id}
+                  className="rounded-2xl border border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:border-blue-300 transition"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-extrabold text-slate-900 text-base">
+                        {lesson.pupilName}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                        {formatDisplayDate(lesson.date)} at {lesson.startTime} (
+                        {lesson.durationMinutes} mins)
+                      </span>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${
+                          isPaid
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {lesson.paymentStatus === 'paid_online'
+                          ? `Paid Online (£${lessonPrice.toFixed(2)})`
+                          : lesson.paymentStatus === 'paid_cash'
+                          ? `Cash Paid (£${lessonPrice.toFixed(2)})`
+                          : `Cash Due on Lesson (£${lessonPrice.toFixed(2)})`}
+                      </span>
+                      {pupilOwedLateCount > 0 && (
+                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-red-100 text-red-800">
+                          + Late Cancel Fee Due (Collect 2 Lessons)
+                        </span>
+                      )}
+                      {lesson.isBlock10 && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700">
+                          10-Lesson Block
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-600">
+                      <strong>Pick-up:</strong> {lesson.pickupAddress} ({lesson.pickupArea}) •{' '}
+                      <strong>Drop-off:</strong> {lesson.dropoffAddress} ({lesson.dropoffArea})
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <input
+                      type="text"
+                      value={noteDrafts[lesson.id] || ''}
+                      onChange={(e) =>
+                        setNoteDrafts((prev) => ({ ...prev, [lesson.id]: e.target.value }))
+                      }
+                      placeholder="Optional lesson notes for pupil..."
+                      className="px-3 py-2 rounded-xl border border-slate-300 text-xs outline-none focus:border-blue-500 min-w-[180px]"
+                    />
+                    {!isPaid && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateLessonPaymentStatus(lesson, 'paid_cash')}
+                        className="px-3 py-2 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold whitespace-nowrap"
+                      >
+                        Mark Cash Paid
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onMarkLessonDelivered(lesson, noteDrafts[lesson.id] || '')}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                    >
+                      <CheckCircle2 className="w-4 h-4" /> Mark Delivered
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onCancelLesson(lesson)}
+                      className="px-3 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -2958,6 +3253,7 @@ function PupilDashboardView({
   onGoToSettings,
 }) {
   const [bookingMode, setBookingMode] = useState('single'); // 'single' | 'block10'
+  const [paymentChoice, setPaymentChoice] = useState('online'); // 'online' | 'cash'
   const [selectedDate, setSelectedDate] = useState(getTodayDateStr());
   const [durationMinutes, setDurationMinutes] = useState(60);
   const [selectedTime, setSelectedTime] = useState('');
@@ -3149,8 +3445,48 @@ function PupilDashboardView({
 
   const rates = getPupilEffectiveRates(currentUser, settings);
 
+  const myUnpaidLateFees = useMemo(
+    () =>
+      lessons.filter(
+        (l) =>
+          l.pupilId === currentUser.id &&
+          l.status === 'cancelled' &&
+          l.paymentStatus === 'late_cancel_cash_owed'
+      ),
+    [lessons, currentUser.id]
+  );
+
+  const myLateFeeBalance = Number(
+    myUnpaidLateFees
+      .reduce(
+        (sum, l) =>
+          sum + Number(l.lateCancellationFee ?? calculateLessonPrice(l, rates)),
+        0
+      )
+      .toFixed(2)
+  );
+
   return (
     <div className="space-y-6">
+      {/* Outstanding <48hr Late Cancellation Balance Banner */}
+      {myLateFeeBalance > 0 && (
+        <div className="bg-red-50 border border-red-200 rounded-2xl p-4 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+          <div className="text-xs text-red-900 space-y-1">
+            <div className="text-sm font-extrabold">
+              Late Cancellation Balance Due: £{myLateFeeBalance.toFixed(2)}
+            </div>
+            <p>
+              You have {myUnpaidLateFees.length}{' '}
+              {myUnpaidLateFees.length === 1 ? 'lesson' : 'lessons'} cancelled within 48 hours
+              that had not been paid online. Per our Terms & Conditions, payment for the cancelled
+              lesson is expected in cash at the start of your next lesson alongside that lesson’s
+              fee (effectively paying for 2 lessons).
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Driving Licence Prompt Banner if missing */}
       {!currentUser.licenceNumber && (
         <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -3176,53 +3512,78 @@ function PupilDashboardView({
       )}
 
       {/* Cancel vs Reschedule Prompt Modal */}
-      {cancelPromptLesson && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <h3 className="text-lg font-extrabold text-slate-900">
-              Cancel or Reschedule Lesson?
-            </h3>
-            <p className="text-sm text-slate-600">
-              Would you like to <strong>reschedule</strong> your lesson on{' '}
-              <strong>{formatDisplayDate(cancelPromptLesson.date)}</strong> at{' '}
-              <strong>{cancelPromptLesson.startTime}</strong> to another date/time, or cancel it permanently?
-            </p>
-            <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const target = cancelPromptLesson;
-                  setCancelPromptLesson(null);
-                  setRescheduleLesson(target);
-                  setRescheduleDate(target.date);
-                  setRescheduleTime('');
-                }}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
-              >
-                Reschedule Lesson
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = cancelPromptLesson;
-                  setCancelPromptLesson(null);
-                  onCancelLesson(target);
-                }}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
-              >
-                Cancel Permanently
-              </button>
-              <button
-                type="button"
-                onClick={() => setCancelPromptLesson(null)}
-                className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold"
-              >
-                Keep
-              </button>
+      {cancelPromptLesson && (() => {
+        const hrsLeft = getHoursUntilLesson(cancelPromptLesson);
+        const isWithin48Hrs = hrsLeft < 48;
+        const lessonFee = Number(
+          cancelPromptLesson.price ?? calculateLessonPrice(cancelPromptLesson, rates)
+        );
+        const wasPaidOnline = cancelPromptLesson.paymentStatus === 'paid_online';
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+              <h3 className="text-lg font-extrabold text-slate-900">
+                Cancel or Reschedule Lesson?
+              </h3>
+              <p className="text-sm text-slate-600">
+                Would you like to <strong>reschedule</strong> your lesson on{' '}
+                <strong>{formatDisplayDate(cancelPromptLesson.date)}</strong> at{' '}
+                <strong>{cancelPromptLesson.startTime}</strong> to another date/time, or cancel it permanently?
+              </p>
+              {isWithin48Hrs && (
+                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
+                  <div className="font-extrabold">
+                    ⚠️ Less than 48 hours’ notice ({Math.max(0, Math.floor(hrsLeft))} hrs remaining)
+                  </div>
+                  <p>
+                    {wasPaidOnline
+                      ? `Because this lesson is within 48 hours, cancelling permanently forfeits your £${lessonFee.toFixed(
+                          2
+                        )} online payment.`
+                      : `Because this lesson is within 48 hours and was not paid online, you will still be charged £${lessonFee.toFixed(
+                          2
+                        )}—payable in cash at the start of your next lesson (effectively paying for 2 lessons).`}
+                  </p>
+                </div>
+              )}
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = cancelPromptLesson;
+                    setCancelPromptLesson(null);
+                    setRescheduleLesson(target);
+                    setRescheduleDate(target.date);
+                    setRescheduleTime('');
+                  }}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+                >
+                  Reschedule Lesson
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = cancelPromptLesson;
+                    setCancelPromptLesson(null);
+                    onCancelLesson(target);
+                  }}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
+                >
+                  {isWithin48Hrs ? 'Cancel & Accept Fee' : 'Cancel Permanently'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCancelPromptLesson(null)}
+                  className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold"
+                >
+                  Keep
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Reschedule Lesson Modal */}
       {rescheduleLesson && (
@@ -3596,6 +3957,47 @@ function PupilDashboardView({
               </div>
             )}
 
+            {/* Payment Method Choice (Online Card/Apple Pay vs Pay Cash on Lesson) */}
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+              <div className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                Choose Payment Method
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setPaymentChoice('online')}
+                  className={`p-3.5 rounded-xl border text-left transition ${
+                    paymentChoice === 'online'
+                      ? 'bg-blue-50 border-blue-600 text-blue-950 shadow-sm'
+                      : 'bg-white border-slate-200 text-slate-700 hover:border-blue-300'
+                  }`}
+                >
+                  <div className="text-xs font-extrabold">
+                    💳 Pay Online Now (Card / Apple Pay)
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Secure checkout at time of booking
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentChoice('cash')}
+                  className={`p-3.5 rounded-xl border text-left transition ${
+                    paymentChoice === 'cash'
+                      ? 'bg-emerald-50 border-emerald-600 text-emerald-950 shadow-sm'
+                      : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-300'
+                  }`}
+                >
+                  <div className="text-xs font-extrabold">
+                    💷 Pay Cash on Lesson
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Pay your instructor at the start of the lesson (48h cancel policy applies)
+                  </div>
+                </button>
+              </div>
+            </div>
+
             {/* Confirm Single / Repeat Booking Button */}
             <button
               type="button"
@@ -3616,19 +4018,22 @@ function PupilDashboardView({
                       dropoffAddress: dropoffOption.address,
                       dropoffArea: dropoffOption.area,
                     }));
-                  onCreateBookingRequest(validOccurrences);
+                  onCreateBookingRequest(validOccurrences, paymentChoice);
                 } else {
-                  onCreateBookingRequest({
-                    pupilId: currentUser.id,
-                    pupilName: currentUser.name,
-                    date: selectedDate,
-                    startTime: selectedTime,
-                    durationMinutes,
-                    pickupAddress: pickupOption.address,
-                    pickupArea: pickupOption.area,
-                    dropoffAddress: dropoffOption.address,
-                    dropoffArea: dropoffOption.area,
-                  });
+                  onCreateBookingRequest(
+                    {
+                      pupilId: currentUser.id,
+                      pupilName: currentUser.name,
+                      date: selectedDate,
+                      startTime: selectedTime,
+                      durationMinutes,
+                      pickupAddress: pickupOption.address,
+                      pickupArea: pickupOption.area,
+                      dropoffAddress: dropoffOption.address,
+                      dropoffArea: dropoffOption.area,
+                    },
+                    paymentChoice
+                  );
                 }
                 setSelectedTime('');
               }}
@@ -3637,8 +4042,12 @@ function PupilDashboardView({
               {!selectedTime
                 ? 'Select an Available Start Time Above'
                 : repeatIntervalWeeks > 0
-                ? `Confirm ${repeatPreview.filter((o) => o.available).length} Available Repeat Lessons`
-                : `Confirm Booking — ${formatDisplayDate(selectedDate)} at ${selectedTime}`}
+                ? `Confirm ${repeatPreview.filter((o) => o.available).length} Repeat Lessons (${
+                    paymentChoice === 'online' ? 'Pay Online' : 'Pay Cash on Lesson'
+                  })`
+                : `Confirm Booking (${
+                    paymentChoice === 'online' ? 'Pay Online' : 'Pay Cash on Lesson'
+                  }) — ${formatDisplayDate(selectedDate)} at ${selectedTime}`}
             </button>
           </div>
         ) : (
@@ -3756,6 +4165,46 @@ function PupilDashboardView({
               ))}
             </div>
 
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+              <div className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                Choose Block Payment Method
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setPaymentChoice('online')}
+                  className={`p-3.5 rounded-xl border text-left transition ${
+                    paymentChoice === 'online'
+                      ? 'bg-blue-50 border-blue-600 text-blue-950 shadow-sm'
+                      : 'bg-white border-slate-200 text-slate-700'
+                  }`}
+                >
+                  <div className="text-xs font-extrabold">
+                    💳 Pay £{rates.rateBlock10} Online Now
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Card / Apple Pay / Google Pay
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentChoice('cash')}
+                  className={`p-3.5 rounded-xl border text-left transition ${
+                    paymentChoice === 'cash'
+                      ? 'bg-emerald-50 border-emerald-600 text-emerald-950 shadow-sm'
+                      : 'bg-white border-slate-200 text-slate-700'
+                  }`}
+                >
+                  <div className="text-xs font-extrabold">
+                    💷 Pay £{rates.rateBlock10} Cash on 1st Lesson
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    48-hour late cancellation policy applies
+                  </div>
+                </button>
+              </div>
+            </div>
+
             <button
               type="button"
               disabled={evaluatedBlockRows.some((r) => !r.available) || evaluatedBlockRows.length < 10}
@@ -3772,13 +4221,15 @@ function PupilDashboardView({
                   dropoffArea: dropoffOption.area,
                   isBlock10: true,
                 }));
-                onCreateBookingRequest(payload);
+                onCreateBookingRequest(payload, paymentChoice);
               }}
               className="w-full py-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-extrabold text-sm shadow-lg shadow-blue-600/20 transition"
             >
               {evaluatedBlockRows.some((r) => !r.available)
                 ? 'Adjust Conflicting Dates/Times Above to Book All 10 Lessons'
-                : `Confirm 10-Lesson Block Booking (£${rates.rateBlock10})`}
+                : `Confirm 10-Lesson Block (£${rates.rateBlock10} — ${
+                    paymentChoice === 'online' ? 'Pay Online' : 'Pay Cash'
+                  })`}
             </button>
           </div>
         )}
@@ -3799,10 +4250,26 @@ function PupilDashboardView({
                 className="p-3.5 rounded-xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
                 <div>
-                  <div className="text-sm font-extrabold text-slate-900">
-                    {formatDisplayDate(lesson.date)} at {lesson.startTime} ({lesson.durationMinutes} mins)
+                  <div className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-slate-900">
+                    <span>
+                      {formatDisplayDate(lesson.date)} at {lesson.startTime} ({lesson.durationMinutes} mins)
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-extrabold ${
+                        lesson.paymentStatus === 'paid_online' ||
+                        lesson.paymentStatus === 'paid_cash'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {lesson.paymentStatus === 'paid_online'
+                        ? 'Paid Online'
+                        : lesson.paymentStatus === 'paid_cash'
+                        ? 'Cash Paid'
+                        : 'Cash Due on Lesson'}
+                    </span>
                     {lesson.status === 'pending' && (
-                      <span className="ml-2 px-2 py-0.5 rounded-full text-[11px] bg-amber-100 text-amber-800">
+                      <span className="px-2 py-0.5 rounded-full text-[11px] bg-amber-100 text-amber-800">
                         Pending Approval
                       </span>
                     )}
@@ -3922,6 +4389,15 @@ function PupilLessonDiaryAndCostsView({
   const upcomingCost = Number(
     bookedLessons.reduce((sum, l) => sum + calculateLessonPrice(l, rates), 0).toFixed(2)
   );
+  const lateCancelFeeOwed = Number(
+    cancelledLessons
+      .filter((l) => l.paymentStatus === 'late_cancel_cash_owed')
+      .reduce(
+        (sum, l) => sum + Number(l.lateCancellationFee ?? calculateLessonPrice(l, rates)),
+        0
+      )
+      .toFixed(2)
+  );
 
   const rescheduleSlots = useMemo(() => {
     if (!rescheduleLesson) return [];
@@ -3942,53 +4418,78 @@ function PupilLessonDiaryAndCostsView({
   return (
     <div className="space-y-6">
       {/* Cancel vs Reschedule Prompt Modal */}
-      {cancelPromptLesson && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <h3 className="text-lg font-extrabold text-slate-900">
-              Cancel or Reschedule Lesson?
-            </h3>
-            <p className="text-sm text-slate-600">
-              Would you like to <strong>reschedule</strong> your lesson on{' '}
-              <strong>{formatDisplayDate(cancelPromptLesson.date)}</strong> at{' '}
-              <strong>{cancelPromptLesson.startTime}</strong>, or cancel it permanently?
-            </p>
-            <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const target = cancelPromptLesson;
-                  setCancelPromptLesson(null);
-                  setRescheduleLesson(target);
-                  setRescheduleDate(target.date);
-                  setRescheduleTime('');
-                }}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
-              >
-                Reschedule Lesson
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = cancelPromptLesson;
-                  setCancelPromptLesson(null);
-                  onCancelLesson(target);
-                }}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
-              >
-                Cancel Permanently
-              </button>
-              <button
-                type="button"
-                onClick={() => setCancelPromptLesson(null)}
-                className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold"
-              >
-                Keep
-              </button>
+      {cancelPromptLesson && (() => {
+        const hrsLeft = getHoursUntilLesson(cancelPromptLesson);
+        const isWithin48Hrs = hrsLeft < 48;
+        const lessonFee = Number(
+          cancelPromptLesson.price ?? calculateLessonPrice(cancelPromptLesson, rates)
+        );
+        const wasPaidOnline = cancelPromptLesson.paymentStatus === 'paid_online';
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+              <h3 className="text-lg font-extrabold text-slate-900">
+                Cancel or Reschedule Lesson?
+              </h3>
+              <p className="text-sm text-slate-600">
+                Would you like to <strong>reschedule</strong> your lesson on{' '}
+                <strong>{formatDisplayDate(cancelPromptLesson.date)}</strong> at{' '}
+                <strong>{cancelPromptLesson.startTime}</strong>, or cancel it permanently?
+              </p>
+              {isWithin48Hrs && (
+                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
+                  <div className="font-extrabold">
+                    ⚠️ Less than 48 hours’ notice ({Math.max(0, Math.floor(hrsLeft))} hrs remaining)
+                  </div>
+                  <p>
+                    {wasPaidOnline
+                      ? `Because this lesson is within 48 hours, cancelling permanently forfeits your £${lessonFee.toFixed(
+                          2
+                        )} online payment.`
+                      : `Because this lesson is within 48 hours and was not paid online, £${lessonFee.toFixed(
+                          2
+                        )} is due in cash at the start of your next lesson (effectively paying for 2 lessons).`}
+                  </p>
+                </div>
+              )}
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = cancelPromptLesson;
+                    setCancelPromptLesson(null);
+                    setRescheduleLesson(target);
+                    setRescheduleDate(target.date);
+                    setRescheduleTime('');
+                  }}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+                >
+                  Reschedule Lesson
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = cancelPromptLesson;
+                    setCancelPromptLesson(null);
+                    onCancelLesson(target);
+                  }}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
+                >
+                  {isWithin48Hrs ? 'Cancel & Accept Fee' : 'Cancel Permanently'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCancelPromptLesson(null)}
+                  className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold"
+                >
+                  Keep
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Reschedule Lesson Modal */}
       {rescheduleLesson && (
@@ -4055,7 +4556,7 @@ function PupilLessonDiaryAndCostsView({
       )}
 
       {/* Hours & Lesson Costs Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
         <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
           <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
             Hours Completed
@@ -4086,6 +4587,18 @@ function PupilLessonDiaryAndCostsView({
           </div>
           <div className="text-2xl font-extrabold text-indigo-600 mt-1">
             £{upcomingCost.toFixed(2)}
+          </div>
+        </div>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            Late Cancel Balance Due
+          </div>
+          <div
+            className={`text-2xl font-extrabold mt-1 ${
+              lateCancelFeeOwed > 0 ? 'text-red-600' : 'text-slate-900'
+            }`}
+          >
+            £{lateCancelFeeOwed.toFixed(2)}
           </div>
         </div>
       </div>
@@ -4305,31 +4818,52 @@ function PupilLessonDiaryAndCostsView({
                 No cancelled lessons.
               </div>
             ) : (
-              cancelledLessons.map((lesson) => (
-                <div
-                  key={lesson.id}
-                  className="p-4 rounded-xl border border-red-200 bg-red-50/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div>
-                    <div className="text-sm font-extrabold text-slate-900">
-                      {formatDisplayDate(lesson.date)} at {lesson.startTime} ({lesson.durationMinutes} mins)
+              cancelledLessons.map((lesson) => {
+                const feeAmt = Number(
+                  lesson.lateCancellationFee ?? calculateLessonPrice(lesson, rates)
+                );
+                return (
+                  <div
+                    key={lesson.id}
+                    className="p-4 rounded-xl border border-red-200 bg-red-50/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div>
+                      <div className="text-sm font-extrabold text-slate-900">
+                        {formatDisplayDate(lesson.date)} at {lesson.startTime} (
+                        {lesson.durationMinutes} mins)
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Pick-up: {lesson.pickupAddress}
+                      </div>
+                      {lesson.paymentStatus === 'late_cancel_cash_owed' && (
+                        <div className="text-xs font-extrabold text-red-700 mt-1">
+                          ⚠️ Cancelled &lt;48h: £{feeAmt.toFixed(2)} cash due at start of next lesson (2 lessons total)
+                        </div>
+                      )}
+                      {lesson.paymentStatus === 'late_cancel_paid_retained' && (
+                        <div className="text-xs font-bold text-slate-700 mt-1">
+                          Cancelled &lt;48h: £{feeAmt.toFixed(2)} online payment retained
+                        </div>
+                      )}
+                      {lesson.paymentStatus === 'paid_cash' && lesson.lateCancellation && (
+                        <div className="text-xs font-bold text-emerald-700 mt-1">
+                          ✓ Late cancellation fee (£{feeAmt.toFixed(2)}) settled in cash
+                        </div>
+                      )}
                     </div>
-                    <div className="text-xs text-slate-500">
-                      Pick-up: {lesson.pickupAddress}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => downloadLessonIcs(lesson, 'CANCEL')}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                      >
+                        📅 Remove from Calendar
+                      </button>
+                      <span className="text-xs font-extrabold text-red-600">Cancelled</span>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => downloadLessonIcs(lesson, 'CANCEL')}
-                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
-                    >
-                      📅 Remove from Calendar
-                    </button>
-                    <span className="text-xs font-extrabold text-red-600">Cancelled</span>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         )}
@@ -4759,6 +5293,7 @@ function InstructorPupilsDirectoryView({
   lessons,
   settings,
   onUpdateAccount,
+  onUpdateLessonPaymentStatus,
   onDeleteAccount,
   onAddManualLesson,
   showToast,
@@ -5125,16 +5660,42 @@ function InstructorPupilsDirectoryView({
                   pastLessons.map((l) => (
                     <div
                       key={l.id}
-                      className="p-3.5 rounded-xl border border-slate-200 flex items-center justify-between text-xs"
+                      className="p-3.5 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs"
                     >
-                      <span className="font-extrabold text-slate-900">
-                        {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                      </span>
-                      {l.delivered ? (
-                        <span className="font-extrabold text-emerald-600">Delivered</span>
-                      ) : (
-                        <span className="font-extrabold text-red-600">Cancelled</span>
-                      )}
+                      <div>
+                        <span className="font-extrabold text-slate-900">
+                          {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
+                        </span>
+                        {l.paymentStatus === 'late_cancel_cash_owed' && (
+                          <span className="ml-2 px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-extrabold">
+                            Late Cancel Fee Owed (£
+                            {Number(
+                              l.lateCancellationFee ??
+                                calculateLessonPrice(
+                                  l,
+                                  getPupilEffectiveRates(selectedPupil, settings)
+                                )
+                            ).toFixed(2)}
+                            )
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {l.paymentStatus === 'late_cancel_cash_owed' && (
+                          <button
+                            type="button"
+                            onClick={() => onUpdateLessonPaymentStatus(l, 'paid_cash')}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold"
+                          >
+                            Mark Fee Paid
+                          </button>
+                        )}
+                        {l.delivered ? (
+                          <span className="font-extrabold text-emerald-600">Delivered</span>
+                        ) : (
+                          <span className="font-extrabold text-red-600">Cancelled</span>
+                        )}
+                      </div>
                     </div>
                   ))
                 )}
@@ -6573,6 +7134,86 @@ function AccountAndCalendarSettingsView({
               className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
             >
               Save Rates & Working Hours
+            </button>
+          </div>
+
+          {/* 1a. Stripe Online Payments (Optional Payment Links Fallback) */}
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+            <div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                Stripe Online Payments (Card / Apple Pay / Google Pay)
+              </h2>
+              <p className="text-xs text-slate-600">
+                Once <code>STRIPE_SECRET_KEY</code> is added in Vercel, dynamic checkout runs automatically. You can also paste optional Stripe Payment Links below as a backup.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  1 Hour Stripe Payment Link (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={localSettings.stripePaymentLink1hr || ''}
+                  onChange={(e) =>
+                    setLocalSettings((s) => ({ ...s, stripePaymentLink1hr: e.target.value }))
+                  }
+                  placeholder="https://buy.stripe.com/..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  1.5 Hours Stripe Payment Link (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={localSettings.stripePaymentLink1_5hr || ''}
+                  onChange={(e) =>
+                    setLocalSettings((s) => ({ ...s, stripePaymentLink1_5hr: e.target.value }))
+                  }
+                  placeholder="https://buy.stripe.com/..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  2 Hours Stripe Payment Link (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={localSettings.stripePaymentLink2hr || ''}
+                  onChange={(e) =>
+                    setLocalSettings((s) => ({ ...s, stripePaymentLink2hr: e.target.value }))
+                  }
+                  placeholder="https://buy.stripe.com/..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  10-Lesson Block Stripe Link (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={localSettings.stripePaymentLinkBlock10 || ''}
+                  onChange={(e) =>
+                    setLocalSettings((s) => ({
+                      ...s,
+                      stripePaymentLinkBlock10: e.target.value,
+                    }))
+                  }
+                  placeholder="https://buy.stripe.com/..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+                />
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onUpdateSettings(localSettings)}
+              className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+            >
+              Save Stripe Links
             </button>
           </div>
 
