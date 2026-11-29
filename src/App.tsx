@@ -328,6 +328,22 @@ const addDaysToDateStr = (dateStr, days) => {
   return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
 };
 
+const expandDateRangeStrs = (startStr, endStr) => {
+  const startNorm = normalizeDateStr(startStr);
+  const endNorm = normalizeDateStr(endStr) || startNorm;
+  if (!startNorm) return [];
+  const finalEnd = endNorm < startNorm ? startNorm : endNorm;
+  const dates = [];
+  let cursor = startNorm;
+  let guard = 0;
+  while (cursor <= finalEnd && guard < 366) {
+    dates.push(cursor);
+    cursor = addDaysToDateStr(cursor, 1);
+    guard++;
+  }
+  return dates;
+};
+
 const formatDisplayDate = (dateStr) => {
   const norm = normalizeDateStr(dateStr);
   if (!norm) return '';
@@ -363,7 +379,6 @@ const parseIcsTextToEvents = (icsText) => {
 
   const parseIcsDateTime = (rawVal) => {
     const clean = rawVal.split(':').slice(1).join(':').trim();
-    // YYYYMMDDTHHMMSSZ or YYYYMMDDTHHMMSS
     const dtMatch = clean.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
     if (dtMatch) {
       const [, y, mo, d, h, mi, s, z] = dtMatch;
@@ -517,10 +532,8 @@ const computeSlotAvailability = ({
     let available = true;
     let conflictReason = '';
 
-    // Check direct overlaps with unavailability, rota, and lessons
     for (const block of blockedIntervals) {
       if (block.type === 'lesson') {
-        // Previous lesson ending before or at candidate start
         if (block.end <= start) {
           const driveMins = estimateTravelMinutes(block.dropoffArea, pickupArea);
           if (driveMins > 30) {
@@ -535,7 +548,6 @@ const computeSlotAvailability = ({
             break;
           }
         } else if (block.start >= end) {
-          // Candidate lesson ending before next booked lesson
           const driveMins = estimateTravelMinutes(dropoffArea, block.pickupArea);
           if (driveMins > 30) {
             available = false;
@@ -549,7 +561,6 @@ const computeSlotAvailability = ({
             break;
           }
         } else {
-          // Direct time overlap
           available = false;
           conflictReason = block.label;
           break;
@@ -1017,7 +1028,6 @@ export default function App() {
     const services = getConfiguredEmailServices();
     if (!toEmail || services.length === 0) return;
 
-    // Rotate starting service so usage spreads evenly across configured EmailJS accounts
     const startIdx = Math.floor(Date.now() / 1000) % services.length;
     const ordered = [
       ...services.slice(startIdx),
@@ -1188,7 +1198,6 @@ export default function App() {
       setForgotStep(2);
       setAuthNotice(`A 6-digit reset code has been emailed to ${target.email}.`);
     } else {
-      // Fallback: verify registered phone number (last 4 digits or full match)
       const cleanSavedPhone = String(target.phone || '').replace(/\s+/g, '');
       const cleanEnteredPhone = String(forgotPhone || '').replace(/\s+/g, '');
       if (!cleanEnteredPhone || cleanSavedPhone.slice(-6) !== cleanEnteredPhone.slice(-6)) {
@@ -1661,8 +1670,6 @@ export default function App() {
       return;
     }
 
-    // Calculate required booking window:
-    // 1 hr before test (rounded down to nearest 30-min slot) + 1 hr test + travel back to home postcode
     const testStartMins = timeToMinutes(practicalTestTime);
     const rawPreStart = testStartMins - 60;
     const roundedStartMins = Math.floor(rawPreStart / 30) * 30;
@@ -2625,14 +2632,33 @@ export default function App() {
               showToast('Settings saved!');
             }}
             onAddUnavailability={async (block) => {
-              const id = `unav_${Date.now()}`;
-              const item = { id, ...block };
+              const datesToBlock = expandDateRangeStrs(
+                block.startDate || block.date,
+                block.endDate || block.startDate || block.date
+              );
+              if (datesToBlock.length === 0) return;
+
+              const createdItems = datesToBlock.map((dStr, idx) => ({
+                id: `unav_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+                date: dStr,
+                allDay: Boolean(block.allDay),
+                startTime: block.startTime || '09:00',
+                endTime: block.endTime || '17:00',
+                reason: block.reason || 'Unavailable',
+              }));
+
               if (hasRealFirebaseConfig && dbInstance) {
-                await setDoc(doc(dbInstance, 'unavailability', id), item);
+                for (const item of createdItems) {
+                  await setDoc(doc(dbInstance, 'unavailability', item.id), item);
+                }
               } else {
-                setUnavailability((prev) => [...prev, item]);
+                setUnavailability((prev) => [...prev, ...createdItems]);
               }
-              showToast('Diary unavailability added.');
+              showToast(
+                createdItems.length === 1
+                  ? 'Diary unavailability added.'
+                  : `Blocked out ${createdItems.length} days in your diary.`
+              );
             }}
             onRemoveUnavailability={async (id) => {
               if (hasRealFirebaseConfig && dbInstance) {
@@ -2877,7 +2903,6 @@ function PupilDashboardView({
   const [repeatIntervalWeeks, setRepeatIntervalWeeks] = useState(0);
   const [repeatCount, setRepeatCount] = useState(4);
 
-  // Pick-up & drop-off location options
   const locationOptions = useMemo(() => {
     const base = [
       {
@@ -2906,7 +2931,7 @@ function PupilDashboardView({
   // 10-Lesson Block builder state
   const [blockStartDate, setBlockStartDate] = useState(getTodayDateStr());
   const [blockDefaultTime, setBlockDefaultTime] = useState('10:00');
-  const [blockDaysOfWeek, setBlockDaysOfWeek] = useState([6]); // Saturday default
+  const [blockDaysOfWeek, setBlockDaysOfWeek] = useState([6]);
   const [blockRows, setBlockRows] = useState([]);
 
   useEffect(() => {
@@ -4306,7 +4331,6 @@ function InstructorPupilsDirectoryView({
   const [lessonFilter, setLessonFilter] = useState('future'); // 'future' | 'past'
   const [confirmDeletePupil, setConfirmDeletePupil] = useState(null);
 
-  // Manual lesson entry state for the selected pupil
   const [showManualLessonForm, setShowManualLessonForm] = useState(false);
   const [manualDate, setManualDate] = useState(getTodayDateStr());
   const [manualStartTime, setManualStartTime] = useState('10:00');
@@ -5460,12 +5484,24 @@ function AccountAndCalendarSettingsView({
     publicKey: '',
   });
 
-  // Manual Diary Unavailability State
-  const [unavDate, setUnavDate] = useState(getTodayDateStr());
+  // Manual Diary Unavailability State (Start Date -> End Date Range)
+  const [unavStartDate, setUnavStartDate] = useState(getTodayDateStr());
+  const [unavEndDate, setUnavEndDate] = useState(getTodayDateStr());
   const [unavAllDay, setUnavAllDay] = useState(false);
   const [unavStart, setUnavStart] = useState('09:00');
   const [unavEnd, setUnavEnd] = useState('17:00');
   const [unavReason, setUnavReason] = useState('');
+
+  // Sorted Unavailability List (Closest date to furthest date)
+  const sortedUnavailability = useMemo(
+    () =>
+      [...unavailability].sort((a, b) => {
+        const dateCmp = normalizeDateStr(a.date).localeCompare(normalizeDateStr(b.date));
+        if (dateCmp !== 0) return dateCmp;
+        return String(a.startTime || '00:00').localeCompare(String(b.startTime || '00:00'));
+      }),
+    [unavailability]
+  );
 
   // Confirm account deletion modal
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -6157,15 +6193,37 @@ function AccountAndCalendarSettingsView({
             )}
           </div>
 
-          {/* 3. Manual Diary Unavailability */}
+          {/* 3. Manual Diary Unavailability (Start Date -> End Date Range) */}
           <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-            <h2 className="text-lg font-extrabold text-slate-900">
-              Block Out Holidays / Personal Unavailability
-            </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+            <div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                Block Out Holidays / Personal Unavailability
+              </h2>
+              <p className="text-xs text-slate-600">
+                Choose a Start Date and End Date to block out a single day or an entire holiday range at once.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Date</label>
-                <CalendarDateInput value={unavDate} onChange={setUnavDate} />
+                <label className="block text-xs font-bold text-slate-700 mb-1">Start Date</label>
+                <CalendarDateInput
+                  value={unavStartDate}
+                  onChange={(newStart) => {
+                    setUnavStartDate(newStart);
+                    if (!unavEndDate || unavEndDate < newStart) {
+                      setUnavEndDate(newStart);
+                    }
+                  }}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">End Date</label>
+                <CalendarDateInput
+                  value={unavEndDate}
+                  minDate={unavStartDate}
+                  onChange={setUnavEndDate}
+                />
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Reason</label>
@@ -6177,7 +6235,7 @@ function AccountAndCalendarSettingsView({
                   className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {!unavAllDay && (
                   <>
                     <input
@@ -6203,30 +6261,35 @@ function AccountAndCalendarSettingsView({
                   All Day
                 </label>
               </div>
-              <button
-                type="button"
-                onClick={async () => {
-                  await onAddUnavailability({
-                    date: unavDate,
-                    allDay: unavAllDay,
-                    startTime: unavStart,
-                    endTime: unavEnd,
-                    reason: unavReason || 'Unavailable',
-                  });
-                  setUnavReason('');
-                }}
-                className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
-              >
-                Block Time
-              </button>
             </div>
 
-            {unavailability.length > 0 && (
+            <button
+              type="button"
+              onClick={async () => {
+                await onAddUnavailability({
+                  startDate: unavStartDate,
+                  endDate: unavEndDate || unavStartDate,
+                  allDay: unavAllDay,
+                  startTime: unavStart,
+                  endTime: unavEnd,
+                  reason: unavReason || 'Unavailable',
+                });
+                setUnavReason('');
+              }}
+              className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+            >
+              Block Time Off
+            </button>
+
+            {sortedUnavailability.length > 0 && (
               <div className="space-y-2 pt-2">
-                {unavailability.map((u) => (
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Scheduled Time Off (Closest to Furthest)
+                </div>
+                {sortedUnavailability.map((u) => (
                   <div
                     key={u.id}
-                    className="p-3 rounded-xl border border-slate-200 flex items-center justify-between text-xs"
+                    className="p-3 rounded-xl border border-slate-200 bg-white text-slate-900 flex items-center justify-between text-xs"
                   >
                     <span>
                       <strong>{formatDisplayDate(u.date)}:</strong> {u.reason} (
