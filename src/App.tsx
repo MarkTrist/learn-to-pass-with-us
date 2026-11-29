@@ -1829,10 +1829,42 @@ export default function App() {
   };
 
   // Work Rota Sync (.ics URL or file)
-  const handleSyncRotaFromText = async (icsContent, sourceUrl = '') => {
+  const fetchRotaTextWithFallback = async (rawInput) => {
+    let targetUrl = String(rawInput || '').trim();
+    if (!targetUrl) return '';
+    if (!targetUrl.startsWith('http') && targetUrl.includes('@')) {
+      targetUrl = `https://calendar.google.com/calendar/ical/${encodeURIComponent(
+        targetUrl
+      )}/public/basic.ics`;
+    }
+
+    const candidates = [
+      targetUrl,
+      `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
+      `https://corsproxy.io/?${encodeURIComponent(targetUrl)}`,
+    ];
+
+    for (const candidateUrl of candidates) {
+      try {
+        const res = await fetch(candidateUrl);
+        if (!res.ok) continue;
+        const text = await res.text();
+        if (text && text.includes('BEGIN:VCALENDAR')) {
+          return text;
+        }
+      } catch {
+        // Try next proxy candidate
+      }
+    }
+    throw new Error('Could not fetch calendar feed');
+  };
+
+  const handleSyncRotaFromText = async (icsContent, sourceUrl = '', silent = false) => {
     const parsed = parseIcsTextToEvents(icsContent);
     if (parsed.length === 0) {
-      showToast('No calendar shifts were found in that feed/file.', 'error');
+      if (!silent) {
+        showToast('No calendar shifts were found in that feed/file.', 'error');
+      }
       return false;
     }
 
@@ -1854,9 +1886,23 @@ export default function App() {
       }
     }
 
-    showToast(`Synced ${parsed.length} rota shifts (+1hr pre/post buffers applied)!`);
+    if (!silent) {
+      showToast(`Synced ${parsed.length} rota shifts (+1hr pre/post buffers applied)!`);
+    }
     return true;
   };
+
+  // Auto-sync saved public .ics URL silently when instructor signs in
+  const autoSyncedUrlRef = useRef('');
+  useEffect(() => {
+    if (!isInstructor || !schoolSettings.rotaUrl) return;
+    if (autoSyncedUrlRef.current === schoolSettings.rotaUrl) return;
+    autoSyncedUrlRef.current = schoolSettings.rotaUrl;
+
+    fetchRotaTextWithFallback(schoolSettings.rotaUrl)
+      .then((text) => handleSyncRotaFromText(text, schoolSettings.rotaUrl, true))
+      .catch(() => {});
+  }, [isInstructor, schoolSettings.rotaUrl]);
 
   // ============================================================================
   // 6. AUTHENTICATION SCREEN (NO DEMO ACCOUNTS)
@@ -2596,6 +2642,7 @@ export default function App() {
               }
               showToast('Diary unavailability removed.');
             }}
+            onFetchRotaUrl={fetchRotaTextWithFallback}
             onSyncRotaFromText={handleSyncRotaFromText}
             showToast={showToast}
           />
@@ -5361,6 +5408,7 @@ function AccountAndCalendarSettingsView({
   onUpdateSettings,
   onAddUnavailability,
   onRemoveUnavailability,
+  onFetchRotaUrl,
   onSyncRotaFromText,
   showToast,
 }) {
@@ -6038,20 +6086,12 @@ function AccountAndCalendarSettingsView({
                 type="button"
                 onClick={async () => {
                   if (!rotaUrl.trim()) return;
-                  let fetchUrl = rotaUrl.trim();
-                  if (!fetchUrl.startsWith('http') && fetchUrl.includes('@')) {
-                    fetchUrl = `https://calendar.google.com/calendar/ical/${encodeURIComponent(
-                      fetchUrl
-                    )}/public/basic.ics`;
-                  }
                   try {
-                    const res = await fetch(fetchUrl);
-                    if (!res.ok) throw new Error('Fetch blocked');
-                    const text = await res.text();
+                    const text = await onFetchRotaUrl(rotaUrl.trim());
                     await onSyncRotaFromText(text, rotaUrl.trim());
                   } catch {
                     showToast(
-                      'Browser blocked direct URL fetch (private/CORS). Use Upload .ics File or Hourly Auto-Sync below.',
+                      'Could not fetch that calendar URL. Make sure "Make the calendar publicly accessible" is enabled, or upload the .ics file below.',
                       'error'
                     );
                   }
