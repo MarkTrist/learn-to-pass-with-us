@@ -2477,6 +2477,33 @@ export default function App() {
             settings={schoolSettings}
             onUpdateAccount={persistAccountUpdate}
             onDeleteAccount={handleDeleteAccount}
+            onAddManualLesson={async (newLesson) => {
+              const lessonId = `les_man_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+              const record = {
+                id: lessonId,
+                ...newLesson,
+                createdAt: new Date().toISOString(),
+              };
+              if (hasRealFirebaseConfig && dbInstance) {
+                await setDoc(doc(dbInstance, 'lessons', lessonId), record);
+              } else {
+                setLessons((prev) => [...prev, record]);
+              }
+              const targetPupil = accounts.find((a) => a.id === newLesson.pupilId);
+              if (targetPupil) {
+                const hrs = (Number(newLesson.durationMinutes) || 60) / 60;
+                const updates = {};
+                if (newLesson.delivered) {
+                  updates.hoursDelivered = Number(((targetPupil.hoursDelivered || 0) + hrs).toFixed(2));
+                } else if (newLesson.status === 'cancelled') {
+                  updates.hoursCancelled = Number(((targetPupil.hoursCancelled || 0) + hrs).toFixed(2));
+                } else {
+                  updates.hoursBooked = Number(((targetPupil.hoursBooked || 0) + hrs).toFixed(2));
+                }
+                await persistAccountUpdate(targetPupil.id, updates);
+              }
+              showToast(`Manual lesson added for ${newLesson.pupilName}!`);
+            }}
             showToast={showToast}
           />
         )}
@@ -4196,12 +4223,21 @@ function InstructorPupilsDirectoryView({
   settings,
   onUpdateAccount,
   onDeleteAccount,
+  onAddManualLesson,
   showToast,
 }) {
   const pupils = useMemo(() => accounts.filter((a) => a.role === 'pupil'), [accounts]);
   const [selectedPupilId, setSelectedPupilId] = useState(pupils[0]?.id || '');
   const [lessonFilter, setLessonFilter] = useState('future'); // 'future' | 'past'
   const [confirmDeletePupil, setConfirmDeletePupil] = useState(null);
+
+  // Manual lesson entry state for the selected pupil
+  const [showManualLessonForm, setShowManualLessonForm] = useState(false);
+  const [manualDate, setManualDate] = useState(getTodayDateStr());
+  const [manualStartTime, setManualStartTime] = useState('10:00');
+  const [manualDuration, setManualDuration] = useState(60);
+  const [manualStatus, setManualStatus] = useState('confirmed'); // 'confirmed' | 'delivered' | 'cancelled'
+  const [manualNote, setManualNote] = useState('');
 
   useEffect(() => {
     if (!pupils.some((p) => p.id === selectedPupilId)) {
@@ -4260,26 +4296,32 @@ function InstructorPupilsDirectoryView({
       .reduce((sum, l) => sum + (Number(l.durationMinutes) || 60) / 60, 0)
       .toFixed(2)
   );
-  const cancelledHours = Number(
-    pupilLessons
-      .filter((l) => l.status === 'cancelled')
+  const bookedHours = Number(
+    futureLessons
       .reduce((sum, l) => sum + (Number(l.durationMinutes) || 60) / 60, 0)
       .toFixed(2)
   );
-  const bookedHours = Number(
-    futureLessons.reduce((sum, l) => sum + (Number(l.durationMinutes) || 60) / 60, 0).toFixed(2)
+  const cancelledHours = Number(
+    pupilLessons
+      .filter((l) => l.status === 'cancelled' || l.status === 'declined')
+      .reduce((sum, l) => sum + (Number(l.durationMinutes) || 60) / 60, 0)
+      .toFixed(2)
   );
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      {/* Confirm Pupil Account Deletion Modal */}
       {confirmDeletePupil && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <h3 className="text-lg font-extrabold text-slate-900">Delete Pupil Account?</h3>
+            <h3 className="text-lg font-extrabold text-slate-900">
+              Delete {confirmDeletePupil.name}’s Account?
+            </h3>
             <p className="text-sm text-slate-600">
-              Deleting <strong>{confirmDeletePupil.name}</strong> will permanently remove their profile and all booked, completed, and cancelled lessons, freeing up all slots in your diary.
+              Deleting this pupil account will permanently remove their profile and all of their
+              lessons (booked, completed, and cancelled), freeing up every slot in your diary.
             </p>
-            <div className="flex justify-end gap-2">
+            <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setConfirmDeletePupil(null)}
@@ -4294,9 +4336,9 @@ function InstructorPupilsDirectoryView({
                   setConfirmDeletePupil(null);
                   onDeleteAccount(target.id);
                 }}
-                className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold"
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
               >
-                Confirm Delete Pupil
+                Confirm Delete
               </button>
             </div>
           </div>
@@ -4304,37 +4346,41 @@ function InstructorPupilsDirectoryView({
       )}
 
       {/* Pupil Selector List */}
-      <div className="lg:col-span-4 space-y-2">
+      <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2 h-fit">
+        <div className="text-xs font-bold uppercase tracking-wider text-slate-400 px-2 pb-1">
+          Registered Pupils ({pupils.length})
+        </div>
         {pupils.map((p) => (
           <button
             key={p.id}
             type="button"
             onClick={() => setSelectedPupilId(p.id)}
-            className={`w-full p-4 rounded-2xl border text-left transition ${
+            className={`w-full p-3.5 rounded-xl border text-left transition ${
               p.id === selectedPupil?.id
-                ? 'bg-blue-50 border-blue-600 shadow-sm'
+                ? 'bg-blue-50 border-blue-600 text-blue-950'
                 : 'bg-white border-slate-200 hover:border-blue-300'
             }`}
           >
-            <div className="font-extrabold text-slate-900 text-sm">{p.name}</div>
-            <div className="text-xs text-slate-500 mt-0.5">
-              {p.postcodeArea} • {p.phone || p.email}
+            <div className="font-extrabold text-sm">{p.name}</div>
+            <div className="text-xs text-slate-500">
+              {p.postcodeArea} • PIN: {p.pupilPin || '—'}
             </div>
           </button>
         ))}
       </div>
 
-      {/* Selected Pupil Detail Panel */}
+      {/* Selected Pupil Detail Profile */}
       {selectedPupil && (
         <div className="lg:col-span-8 space-y-5">
-          {/* Header & Hours Strip */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-xl font-extrabold text-slate-900">{selectedPupil.name}</h2>
                 <p className="text-xs text-slate-500">
-                  {selectedPupil.address} ({selectedPupil.postcodeArea}) • {selectedPupil.email} •{' '}
-                  {selectedPupil.phone}
+                  {selectedPupil.email} • {selectedPupil.phone}
+                </p>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {selectedPupil.address} ({selectedPupil.postcodeArea})
                 </p>
               </div>
               <button
@@ -4342,56 +4388,162 @@ function InstructorPupilsDirectoryView({
                 onClick={() => setConfirmDeletePupil(selectedPupil)}
                 className="px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold flex items-center gap-1.5"
               >
-                <Trash2 className="w-3.5 h-3.5" /> Delete Pupil
+                <Trash2 className="w-3.5 h-3.5" /> Delete Account
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-3 bg-slate-50 p-4 rounded-2xl border border-slate-200 text-center">
-              <div>
-                <div className="text-lg font-extrabold text-emerald-600">
-                  {deliveredHours} hrs
-                </div>
-                <div className="text-[11px] font-bold text-slate-500 uppercase">Delivered</div>
+            {/* Hours Delivered / Booked / Cancelled */}
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
+                <div className="text-[11px] font-bold text-emerald-700">Hours Delivered</div>
+                <div className="text-xl font-extrabold text-emerald-900">{deliveredHours} hrs</div>
               </div>
-              <div>
-                <div className="text-lg font-extrabold text-red-600">
-                  {cancelledHours} hrs
-                </div>
-                <div className="text-[11px] font-bold text-slate-500 uppercase">Cancelled</div>
+              <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200">
+                <div className="text-[11px] font-bold text-blue-700">Hours Booked</div>
+                <div className="text-xl font-extrabold text-blue-900">{bookedHours} hrs</div>
               </div>
-              <div>
-                <div className="text-lg font-extrabold text-blue-600">
-                  {bookedHours} hrs
-                </div>
-                <div className="text-[11px] font-bold text-slate-500 uppercase">Booked</div>
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200">
+                <div className="text-[11px] font-bold text-red-700">Hours Cancelled</div>
+                <div className="text-xl font-extrabold text-red-900">{cancelledHours} hrs</div>
               </div>
             </div>
 
-            {/* Future Lessons vs Past Lessons Toggle */}
-            <div className="grid grid-cols-2 bg-slate-100 p-1 rounded-2xl">
+            {/* Future Lessons vs Past Lessons Toggle + Add Manual Lesson Button */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="grid grid-cols-2 bg-slate-100 p-1 rounded-2xl flex-1">
+                <button
+                  type="button"
+                  onClick={() => setLessonFilter('future')}
+                  className={`py-2 rounded-xl text-xs font-extrabold transition ${
+                    lessonFilter === 'future'
+                      ? 'bg-white text-blue-700 shadow-sm'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Future Lessons ({futureLessons.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLessonFilter('past')}
+                  className={`py-2 rounded-xl text-xs font-extrabold transition ${
+                    lessonFilter === 'past'
+                      ? 'bg-white text-blue-700 shadow-sm'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Past Lessons ({pastLessons.length})
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={() => setLessonFilter('future')}
-                className={`py-2 rounded-xl text-xs font-extrabold transition ${
-                  lessonFilter === 'future'
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'text-slate-600'
-                }`}
+                onClick={() => setShowManualLessonForm((v) => !v)}
+                className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 whitespace-nowrap"
               >
-                Future Lessons ({futureLessons.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setLessonFilter('past')}
-                className={`py-2 rounded-xl text-xs font-extrabold transition ${
-                  lessonFilter === 'past'
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'text-slate-600'
-                }`}
-              >
-                Past Lessons ({pastLessons.length})
+                <Plus className="w-4 h-4" />
+                <span>{showManualLessonForm ? 'Close Manual Lesson' : 'Add Lesson Manually'}</span>
               </button>
             </div>
+
+            {/* Manual Lesson Entry Form */}
+            {showManualLessonForm && (
+              <div className="p-4 rounded-2xl border border-blue-200 bg-white text-slate-900 space-y-3 shadow-sm">
+                <div className="text-sm font-extrabold text-slate-900">
+                  Add Manual Lesson for {selectedPupil.name}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Lesson Date
+                    </label>
+                    <CalendarDateInput value={manualDate} onChange={setManualDate} />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Start Time
+                    </label>
+                    <input
+                      type="time"
+                      value={manualStartTime}
+                      onChange={(e) => setManualStartTime(e.target.value)}
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Duration
+                    </label>
+                    <select
+                      value={manualDuration}
+                      onChange={(e) => setManualDuration(Number(e.target.value))}
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                    >
+                      <option value={60}>1 Hour (60 mins)</option>
+                      <option value={90}>1.5 Hours (90 mins)</option>
+                      <option value={120}>2 Hours (120 mins)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Lesson Status
+                    </label>
+                    <select
+                      value={manualStatus}
+                      onChange={(e) => setManualStatus(e.target.value)}
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                    >
+                      <option value="confirmed">Booked (Upcoming)</option>
+                      <option value="delivered">Delivered (Completed)</option>
+                      <option value="cancelled">Cancelled</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Instructor Notes (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={manualNote}
+                    onChange={(e) => setManualNote(e.target.value)}
+                    placeholder="Optional notes about this lesson..."
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowManualLessonForm(false)}
+                    className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onAddManualLesson({
+                        pupilId: selectedPupil.id,
+                        pupilName: selectedPupil.name,
+                        date: normalizeDateStr(manualDate),
+                        startTime: manualStartTime,
+                        durationMinutes: manualDuration,
+                        pickupAddress: selectedPupil.address || 'Home Address',
+                        pickupArea: selectedPupil.postcodeArea || 'PO19',
+                        dropoffAddress: selectedPupil.address || 'Home Address',
+                        dropoffArea: selectedPupil.postcodeArea || 'PO19',
+                        status: manualStatus === 'cancelled' ? 'cancelled' : 'confirmed',
+                        delivered: manualStatus === 'delivered',
+                        instructorNote: manualNote.trim(),
+                      });
+                      setManualNote('');
+                      setShowManualLessonForm(false);
+                    }}
+                    className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                  >
+                    Save Manual Lesson
+                  </button>
+                </div>
+              </div>
+            )}
 
             {lessonFilter === 'future' ? (
               <div className="space-y-2">
@@ -4491,13 +4643,13 @@ function InstructorPupilsDirectoryView({
           </div>
 
           {/* Custom Lesson Rates for This Pupil */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-extrabold text-slate-900">
                   Custom Lesson Rates for {selectedPupil.name}
                 </h3>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-600">
                   Leave blank to use default school rates (£{settings.rate1hr} / £{settings.rate1_5hr} / £{settings.rate2hr} / £{settings.rateBlock10}).
                 </p>
               </div>
@@ -4522,7 +4674,7 @@ function InstructorPupilsDirectoryView({
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">1 Hr (£)</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">1 Hr (£)</label>
                 <input
                   type="number"
                   placeholder={String(settings.rate1hr)}
@@ -4530,11 +4682,11 @@ function InstructorPupilsDirectoryView({
                   onChange={(e) =>
                     setCustomRateDraft((r) => ({ ...r, rate1hr: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">1.5 Hrs (£)</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">1.5 Hrs (£)</label>
                 <input
                   type="number"
                   placeholder={String(settings.rate1_5hr)}
@@ -4542,11 +4694,11 @@ function InstructorPupilsDirectoryView({
                   onChange={(e) =>
                     setCustomRateDraft((r) => ({ ...r, rate1_5hr: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">2 Hrs (£)</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">2 Hrs (£)</label>
                 <input
                   type="number"
                   placeholder={String(settings.rate2hr)}
@@ -4554,11 +4706,11 @@ function InstructorPupilsDirectoryView({
                   onChange={(e) =>
                     setCustomRateDraft((r) => ({ ...r, rate2hr: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">10-Block (£)</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">10-Block (£)</label>
                 <input
                   type="number"
                   placeholder={String(settings.rateBlock10)}
@@ -4566,7 +4718,7 @@ function InstructorPupilsDirectoryView({
                   onChange={(e) =>
                     setCustomRateDraft((r) => ({ ...r, rateBlock10: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
             </div>
@@ -4584,19 +4736,19 @@ function InstructorPupilsDirectoryView({
           </div>
 
           {/* Pupil 4-Digit PIN & Password Reset Card */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <div>
               <h3 className="text-sm font-extrabold text-slate-900">
                 Pupil 4-Digit Quick PIN & Password Reset
               </h3>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-600">
                 View or update {selectedPupil.name}’s unique 4-digit sign-in PIN, or set a temporary password if they forgot theirs.
               </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-2">
-                <label className="block text-xs font-bold text-slate-600">
+                <label className="block text-xs font-bold text-slate-700">
                   Unique 4-Digit Sign-In PIN
                 </label>
                 <div className="flex gap-2">
@@ -4609,12 +4761,12 @@ function InstructorPupilsDirectoryView({
                       setPupilPinDraft(e.target.value.replace(/\D/g, '').slice(0, 4))
                     }
                     placeholder="4 digits"
-                    className="w-28 px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono font-bold text-center"
+                    className="w-28 px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono font-bold text-center"
                   />
                   <button
                     type="button"
                     onClick={() => setPupilPinDraft(generateUniquePupilPin(accounts))}
-                    className="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700"
+                    className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800"
                   >
                     New Random PIN
                   </button>
@@ -4646,7 +4798,7 @@ function InstructorPupilsDirectoryView({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-xs font-bold text-slate-600">
+                <label className="block text-xs font-bold text-slate-700">
                   Reset Pupil Password
                 </label>
                 <div className="flex gap-2">
@@ -4655,7 +4807,7 @@ function InstructorPupilsDirectoryView({
                     value={pupilPasswordResetDraft}
                     onChange={(e) => setPupilPasswordResetDraft(e.target.value)}
                     placeholder="New password"
-                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                   />
                   <button
                     type="button"
@@ -4670,7 +4822,7 @@ function InstructorPupilsDirectoryView({
                       setPupilPasswordResetDraft('');
                       showToast(`Password reset for ${selectedPupil.name}!`);
                     }}
-                    className="px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold"
+                    className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
                   >
                     Reset
                   </button>
@@ -5141,14 +5293,14 @@ function MessagesView({
               text: textToSend,
             });
           }}
-          className="p-3.5 border-t border-slate-200 flex items-center gap-2"
+          className="p-3.5 border-t border-slate-200 bg-white flex items-center gap-2"
         >
           <input
             type="text"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             placeholder={`Message ${activeContact?.name || ''}...`}
-            className="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 text-sm outline-none focus:border-blue-500"
+            className="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm outline-none focus:border-blue-500"
           />
           <button
             type="submit"
@@ -5191,6 +5343,10 @@ function AccountAndCalendarSettingsView({
   const [glassesRequired, setGlassesRequired] = useState(Boolean(currentUser.glassesRequired));
   const [myPinDraft, setMyPinDraft] = useState(currentUser.pupilPin || '');
   const [myNewPasswordDraft, setMyNewPasswordDraft] = useState('');
+  const [newLocLabel, setNewLocLabel] = useState('');
+  const [newLocAddress, setNewLocAddress] = useState('');
+  const [newLocArea, setNewLocArea] = useState(currentUser.postcodeArea || 'PO19');
+
   // Instructor Settings Draft
   const [localSettings, setLocalSettings] = useState(settings);
   const [termsDraft, setTermsDraft] = useState(settings.termsAndConditions || DEFAULT_TERMS_TEXT);
@@ -5220,6 +5376,13 @@ function AccountAndCalendarSettingsView({
   const [newEmailServiceId, setNewEmailServiceId] = useState('');
   const [newEmailTemplateId, setNewEmailTemplateId] = useState('');
   const [newEmailPublicKey, setNewEmailPublicKey] = useState('');
+  const [editingEmailIdx, setEditingEmailIdx] = useState(null);
+  const [editEmailDraft, setEditEmailDraft] = useState({
+    label: '',
+    serviceId: '',
+    templateId: '',
+    publicKey: '',
+  });
 
   // Manual Diary Unavailability State
   const [unavDate, setUnavDate] = useState(getTodayDateStr());
@@ -5446,7 +5609,7 @@ function AccountAndCalendarSettingsView({
                 value={myNewPasswordDraft}
                 onChange={(e) => setMyNewPasswordDraft(e.target.value)}
                 placeholder="Enter new password to update..."
-                className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
               />
               <button
                 type="button"
@@ -5461,7 +5624,7 @@ function AccountAndCalendarSettingsView({
                   setMyNewPasswordDraft('');
                   showToast('Password updated!');
                 }}
-                className="px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold whitespace-nowrap"
+                className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold whitespace-nowrap"
               >
                 Update Password
               </button>
@@ -5719,40 +5882,40 @@ function AccountAndCalendarSettingsView({
             </h2>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">1 Hour (£)</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">1 Hour (£)</label>
                 <input
                   type="number"
                   value={localSettings.rate1hr}
                   onChange={(e) =>
                     setLocalSettings((s) => ({ ...s, rate1hr: Number(e.target.value) }))
                   }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">1.5 Hours (£)</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">1.5 Hours (£)</label>
                 <input
                   type="number"
                   value={localSettings.rate1_5hr}
                   onChange={(e) =>
                     setLocalSettings((s) => ({ ...s, rate1_5hr: Number(e.target.value) }))
                   }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">2 Hours (£)</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">2 Hours (£)</label>
                 <input
                   type="number"
                   value={localSettings.rate2hr}
                   onChange={(e) =>
                     setLocalSettings((s) => ({ ...s, rate2hr: Number(e.target.value) }))
                   }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
+                <label className="block text-xs font-bold text-slate-700 mb-1">
                   10-Lesson Block (£)
                 </label>
                 <input
@@ -5761,14 +5924,14 @@ function AccountAndCalendarSettingsView({
                   onChange={(e) =>
                     setLocalSettings((s) => ({ ...s, rateBlock10: Number(e.target.value) }))
                   }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
+                <label className="block text-xs font-bold text-slate-700 mb-1">
                   First Lesson Start Time
                 </label>
                 <input
@@ -5777,11 +5940,11 @@ function AccountAndCalendarSettingsView({
                   onChange={(e) =>
                     setLocalSettings((s) => ({ ...s, workStart: e.target.value }))
                   }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
+                <label className="block text-xs font-bold text-slate-700 mb-1">
                   Last Lesson Start Time
                 </label>
                 <input
@@ -5790,11 +5953,11 @@ function AccountAndCalendarSettingsView({
                   onChange={(e) =>
                     setLocalSettings((s) => ({ ...s, workEnd: e.target.value }))
                   }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
+                <label className="block text-xs font-bold text-slate-700 mb-1">
                   Instructor Sign-Up Code
                 </label>
                 <input
@@ -5804,7 +5967,7 @@ function AccountAndCalendarSettingsView({
                     setLocalSettings((s) => ({ ...s, instructorAccessCode: e.target.value }))
                   }
                   placeholder="LTPWU-ADI"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-mono"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono"
                 />
               </div>
             </div>
@@ -5819,12 +5982,12 @@ function AccountAndCalendarSettingsView({
           </div>
 
           {/* 2. Work Rota & External Calendar Sync (.ics + Google Apps Script Auto-Sync) */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <div>
               <h2 className="text-lg font-extrabold text-slate-900">
                 Work Rota & External Calendar Sync (.ics)
               </h2>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-600">
                 Imports your Connecteam / Google shifts and blocks <strong>1 hour before</strong> and{' '}
                 <strong>1 hour after</strong> every shift ({rotaEvents.length} shifts currently synced).
               </p>
@@ -5836,7 +5999,7 @@ function AccountAndCalendarSettingsView({
                 value={rotaUrl}
                 onChange={(e) => setRotaUrl(e.target.value)}
                 placeholder="Paste .ics URL or Google Calendar ID"
-                className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
               />
               <button
                 type="button"
@@ -5867,8 +6030,8 @@ function AccountAndCalendarSettingsView({
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              <label className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-2">
-                <Upload className="w-4 h-4" />
+              <label className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-bold cursor-pointer inline-flex items-center gap-2">
+                <Upload className="w-4 h-4 text-blue-600" />
                 <span>Upload Downloaded .ics File</span>
                 <input
                   type="file"
@@ -5922,23 +6085,23 @@ function AccountAndCalendarSettingsView({
           </div>
 
           {/* 3. Manual Diary Unavailability */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <h2 className="text-lg font-extrabold text-slate-900">
               Block Out Holidays / Personal Unavailability
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">Date</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Date</label>
                 <CalendarDateInput value={unavDate} onChange={setUnavDate} />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">Reason</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Reason</label>
                 <input
                   type="text"
                   value={unavReason}
                   onChange={(e) => setUnavReason(e.target.value)}
                   placeholder="e.g. Holiday / Dentist"
-                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 />
               </div>
               <div className="flex items-center gap-2">
@@ -5948,17 +6111,17 @@ function AccountAndCalendarSettingsView({
                       type="time"
                       value={unavStart}
                       onChange={(e) => setUnavStart(e.target.value)}
-                      className="px-2.5 py-2.5 rounded-xl border border-slate-300 text-xs"
+                      className="px-2.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
                     />
                     <input
                       type="time"
                       value={unavEnd}
                       onChange={(e) => setUnavEnd(e.target.value)}
-                      className="px-2.5 py-2.5 rounded-xl border border-slate-300 text-xs"
+                      className="px-2.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
                     />
                   </>
                 )}
-                <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
                   <input
                     type="checkbox"
                     checked={unavAllDay}
@@ -5979,7 +6142,7 @@ function AccountAndCalendarSettingsView({
                   });
                   setUnavReason('');
                 }}
-                className="px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold"
+                className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
               >
                 Block Time
               </button>
@@ -6061,33 +6224,146 @@ function AccountAndCalendarSettingsView({
                 {emailServicesDraft.map((svc, idx) => (
                   <div
                     key={svc.id || idx}
-                    className="p-3.5 rounded-xl border border-slate-200 bg-white text-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    className="p-3.5 rounded-xl border border-slate-200 bg-white text-slate-900 text-xs"
                   >
-                    <div>
-                      <div className="font-extrabold text-slate-900">
-                        {svc.label || `EmailJS Service #${idx + 1}`}
+                    {editingEmailIdx === idx ? (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                          <input
+                            type="text"
+                            value={editEmailDraft.label}
+                            onChange={(e) =>
+                              setEditEmailDraft((d) => ({ ...d, label: e.target.value }))
+                            }
+                            placeholder="Label"
+                            className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+                          />
+                          <input
+                            type="text"
+                            value={editEmailDraft.serviceId}
+                            onChange={(e) =>
+                              setEditEmailDraft((d) => ({ ...d, serviceId: e.target.value }))
+                            }
+                            placeholder="Service ID"
+                            className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-mono"
+                          />
+                          <input
+                            type="text"
+                            value={editEmailDraft.templateId}
+                            onChange={(e) =>
+                              setEditEmailDraft((d) => ({ ...d, templateId: e.target.value }))
+                            }
+                            placeholder="Template ID"
+                            className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-mono"
+                          />
+                          <input
+                            type="text"
+                            value={editEmailDraft.publicKey}
+                            onChange={(e) =>
+                              setEditEmailDraft((d) => ({ ...d, publicKey: e.target.value }))
+                            }
+                            placeholder="Public Key"
+                            className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-mono"
+                          />
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingEmailIdx(null)}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-bold"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (
+                                !editEmailDraft.serviceId.trim() ||
+                                !editEmailDraft.templateId.trim() ||
+                                !editEmailDraft.publicKey.trim()
+                              ) {
+                                showToast(
+                                  'Service ID, Template ID, and Public Key are required.',
+                                  'error'
+                                );
+                                return;
+                              }
+                              const updated = emailServicesDraft.map((item, i) =>
+                                i === idx
+                                  ? {
+                                      ...item,
+                                      label:
+                                        editEmailDraft.label.trim() ||
+                                        `EmailJS Service #${idx + 1}`,
+                                      serviceId: editEmailDraft.serviceId.trim(),
+                                      templateId: editEmailDraft.templateId.trim(),
+                                      publicKey: editEmailDraft.publicKey.trim(),
+                                    }
+                                  : item
+                              );
+                              setEmailServicesDraft(updated);
+                              setEditingEmailIdx(null);
+                              const first = updated[0] || {};
+                              await onUpdateSettings({
+                                emailjsServices: updated,
+                                emailjsServiceId: first.serviceId || '',
+                                emailjsTemplateId: first.templateId || '',
+                                emailjsPublicKey: first.publicKey || '',
+                              });
+                            }}
+                            className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold"
+                          >
+                            Save Changes
+                          </button>
+                        </div>
                       </div>
-                      <div className="text-slate-600 font-mono mt-0.5">
-                        Service: {svc.serviceId} • Template: {svc.templateId} • Key: {svc.publicKey}
+                    ) : (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <div className="font-extrabold text-slate-900">
+                            {svc.label || `EmailJS Service #${idx + 1}`}
+                          </div>
+                          <div className="text-slate-600 font-mono mt-0.5">
+                            Service: {svc.serviceId} • Template: {svc.templateId} • Key: {svc.publicKey}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 self-start sm:self-center">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingEmailIdx(idx);
+                              setEditEmailDraft({
+                                label: svc.label || `EmailJS Service #${idx + 1}`,
+                                serviceId: svc.serviceId || '',
+                                templateId: svc.templateId || '',
+                                publicKey: svc.publicKey || '',
+                              });
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-700 hover:bg-blue-50 font-bold"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const updated = emailServicesDraft.filter((_, i) => i !== idx);
+                              setEmailServicesDraft(updated);
+                              if (editingEmailIdx === idx) setEditingEmailIdx(null);
+                              const first = updated[0] || {};
+                              await onUpdateSettings({
+                                emailjsServices: updated,
+                                emailjsServiceId: first.serviceId || '',
+                                emailjsTemplateId: first.templateId || '',
+                                emailjsPublicKey: first.publicKey || '',
+                              });
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 font-bold"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const updated = emailServicesDraft.filter((_, i) => i !== idx);
-                        setEmailServicesDraft(updated);
-                        const first = updated[0] || {};
-                        await onUpdateSettings({
-                          emailjsServices: updated,
-                          emailjsServiceId: first.serviceId || '',
-                          emailjsTemplateId: first.templateId || '',
-                          emailjsPublicKey: first.publicKey || '',
-                        });
-                      }}
-                      className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 font-bold self-start sm:self-center"
-                    >
-                      Remove
-                    </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -6164,51 +6440,8 @@ function AccountAndCalendarSettingsView({
             </button>
           </div>
 
-          {/* 5. EmailJS Notifications Configuration */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-            <h2 className="text-lg font-extrabold text-slate-900">
-              EmailJS Message Notifications (Optional)
-            </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input
-                type="text"
-                value={localSettings.emailjsServiceId || ''}
-                onChange={(e) =>
-                  setLocalSettings((s) => ({ ...s, emailjsServiceId: e.target.value }))
-                }
-                placeholder="EmailJS Service ID"
-                className="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
-              />
-              <input
-                type="text"
-                value={localSettings.emailjsTemplateId || ''}
-                onChange={(e) =>
-                  setLocalSettings((s) => ({ ...s, emailjsTemplateId: e.target.value }))
-                }
-                placeholder="EmailJS Template ID"
-                className="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
-              />
-              <input
-                type="text"
-                value={localSettings.emailjsPublicKey || ''}
-                onChange={(e) =>
-                  setLocalSettings((s) => ({ ...s, emailjsPublicKey: e.target.value }))
-                }
-                placeholder="EmailJS Public Key"
-                className="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => onUpdateSettings(localSettings)}
-              className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold"
-            >
-              Save EmailJS Keys
-            </button>
-          </div>
-
           {/* 6. Manage Instructor Accounts */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <h2 className="text-lg font-extrabold text-slate-900">
               Instructor Accounts Management
             </h2>
