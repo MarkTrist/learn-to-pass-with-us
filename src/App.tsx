@@ -5563,26 +5563,19 @@ function AccountAndCalendarSettingsView({
   onSyncRotaFromText,
   showToast,
 }) {
-  if (!currentUser) {
-    return (
-      <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500 text-sm">
-        Please sign in to view and manage your account settings.
-      </div>
-    );
-  }
-
+  const safeUser = currentUser || {};
   const safeSettings = { ...DEFAULT_SCHOOL_SETTINGS, ...(settings || {}) };
 
   // Pupil Driving Licence & Saved Locations State
-  const [licenceNumber, setLicenceNumber] = useState(currentUser.licenceNumber || '');
-  const [licenceExpiry, setLicenceExpiry] = useState(currentUser.licenceExpiry || '');
-  const [dvlaCheckCode, setDvlaCheckCode] = useState(currentUser.dvlaCheckCode || '');
-  const [glassesRequired, setGlassesRequired] = useState(Boolean(currentUser.glassesRequired));
-  const [myPinDraft, setMyPinDraft] = useState(currentUser.pupilPin || '');
+  const [licenceNumber, setLicenceNumber] = useState(safeUser.licenceNumber || '');
+  const [licenceExpiry, setLicenceExpiry] = useState(safeUser.licenceExpiry || '');
+  const [dvlaCheckCode, setDvlaCheckCode] = useState(safeUser.dvlaCheckCode || '');
+  const [glassesRequired, setGlassesRequired] = useState(Boolean(safeUser.glassesRequired));
+  const [myPinDraft, setMyPinDraft] = useState(safeUser.pupilPin || '');
   const [myNewPasswordDraft, setMyNewPasswordDraft] = useState('');
   const [newLocLabel, setNewLocLabel] = useState('');
   const [newLocAddress, setNewLocAddress] = useState('');
-  const [newLocArea, setNewLocArea] = useState(currentUser.postcodeArea || 'PO19');
+  const [newLocArea, setNewLocArea] = useState(safeUser.postcodeArea || 'PO19');
 
   // Instructor Settings Draft
   const [localSettings, setLocalSettings] = useState(safeSettings);
@@ -5648,13 +5641,13 @@ function AccountAndCalendarSettingsView({
   const [deleteTarget, setDeleteTarget] = useState(null);
 
   useEffect(() => {
-    setLicenceNumber(currentUser.licenceNumber || '');
-    setLicenceExpiry(currentUser.licenceExpiry || '');
-    setDvlaCheckCode(currentUser.dvlaCheckCode || '');
-    setGlassesRequired(Boolean(currentUser.glassesRequired));
-    setMyPinDraft(currentUser.pupilPin || '');
-    setNewLocArea(currentUser.postcodeArea || 'PO19');
-  }, [currentUser?.id]);
+    setLicenceNumber(safeUser.licenceNumber || '');
+    setLicenceExpiry(safeUser.licenceExpiry || '');
+    setDvlaCheckCode(safeUser.dvlaCheckCode || '');
+    setGlassesRequired(Boolean(safeUser.glassesRequired));
+    setMyPinDraft(safeUser.pupilPin || '');
+    setNewLocArea(safeUser.postcodeArea || 'PO19');
+  }, [safeUser.id]);
 
   useEffect(() => {
     const merged = { ...DEFAULT_SCHOOL_SETTINGS, ...(settings || {}) };
@@ -5678,6 +5671,14 @@ function AccountAndCalendarSettingsView({
     }
     setEmailServicesDraft(existing);
   }, [settings]);
+
+  if (!currentUser) {
+    return (
+      <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500 text-sm">
+        Please sign in to view and manage your account settings.
+      </div>
+    );
+  }
 
   const handleAddAlternativeLocation = async (e) => {
     e.preventDefault();
