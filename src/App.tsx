@@ -2849,7 +2849,9 @@ function InstructorPupilsDirectoryView({
 }) {
   const pupils = useMemo(() => accounts.filter((acc) => acc.role === 'pupil'), [accounts]);
   const [selectedPupilId, setSelectedPupilId] = useState(null);
-  const [activeSubView, setActiveSubView] = useState('addresses');
+  const [activeSubView, setActiveSubView] = useState('lessons'); // 'lessons' | 'addresses' | 'syllabus'
+  const [lessonHistoryTab, setLessonHistoryTab] = useState('future'); // 'future' | 'past'
+  const [editingHours, setEditingHours] = useState(false);
 
   const selectedPupil = useMemo(
     () => pupils.find((p) => p.id === selectedPupilId) || null,
@@ -2876,6 +2878,7 @@ function InstructorPupilsDirectoryView({
     setHoursBookedDraft(String(Number(selectedPupil.hoursBooked) || 0));
     setHoursDeliveredDraft(String(Number(selectedPupil.hoursDelivered) || 0));
     setHoursCancelledDraft(String(Number(selectedPupil.hoursCancelled) || 0));
+    setEditingHours(false);
   }, [
     selectedPupil?.id,
     selectedPupil?.licenceNumber,
@@ -2887,6 +2890,41 @@ function InstructorPupilsDirectoryView({
     selectedPupil?.hoursDelivered,
     selectedPupil?.hoursCancelled,
   ]);
+
+  const pupilLessonsBreakdown = useMemo(() => {
+    if (!selectedPupil) return { futureLessons: [], pastLessons: [] };
+    const today = getTodayDateStr();
+    const allForPupil = lessons.filter((l) => l.pupilId === selectedPupil.id);
+
+    const futureLessons = allForPupil
+      .filter(
+        (l) =>
+          l.status === 'confirmed' &&
+          !l.delivered &&
+          normalizeDateStr(l.date) >= today
+      )
+      .sort((a, b) =>
+        `${normalizeDateStr(a.date)} ${a.startTime}`.localeCompare(
+          `${normalizeDateStr(b.date)} ${b.startTime}`
+        )
+      );
+
+    const pastLessons = allForPupil
+      .filter(
+        (l) =>
+          l.delivered ||
+          l.status === 'completed' ||
+          l.status === 'cancelled' ||
+          normalizeDateStr(l.date) < today
+      )
+      .sort((a, b) =>
+        `${normalizeDateStr(b.date)} ${b.startTime}`.localeCompare(
+          `${normalizeDateStr(a.date)} ${a.startTime}`
+        )
+      );
+
+    return { futureLessons, pastLessons };
+  }, [lessons, selectedPupil]);
 
   const calculateProgressPct = (pupil) => {
     const progressMap = pupil.syllabusProgress || {};
@@ -2908,8 +2946,8 @@ function InstructorPupilsDirectoryView({
         <div>
           <h2 className="text-xl font-bold text-slate-900">Pupil Directory</h2>
           <p className="text-sm text-slate-500 mt-1">
-            Click on a pupil below to view their pick-up &amp; drop-off addresses, driving licence
-            details, hours delivered/booked/cancelled, syllabus progress, or send a message.
+            Click on a pupil below to view their hours delivered, cancelled &amp; booked, upcoming
+            and past lessons, pick-up/drop-off addresses, licence checks, or syllabus progress.
           </p>
         </div>
         <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 self-start sm:self-auto">
@@ -2937,7 +2975,7 @@ function InstructorPupilsDirectoryView({
                 type="button"
                 onClick={() => {
                   setSelectedPupilId(pupil.id);
-                  setActiveSubView('addresses');
+                  setActiveSubView('lessons');
                 }}
                 className={`text-left p-5 rounded-2xl border transition-all ${
                   isSelected
@@ -3011,7 +3049,7 @@ function InstructorPupilsDirectoryView({
                     }`}
                   >
                     <span>DVSA Syllabus</span>
-                    <span>{upcomingCount} confirmed lesson(s)</span>
+                    <span>{upcomingCount} upcoming lesson(s)</span>
                   </div>
                 </div>
               </button>
@@ -3034,6 +3072,18 @@ function InstructorPupilsDirectoryView({
             </div>
 
             <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={() => setActiveSubView('lessons')}
+                className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition-colors ${
+                  activeSubView === 'lessons'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                Lessons &amp; Hours
+              </button>
+
               <button
                 type="button"
                 onClick={() => setActiveSubView('addresses')}
@@ -3068,77 +3118,216 @@ function InstructorPupilsDirectoryView({
             </div>
           </div>
 
-          {/* Pupil Lesson Hours Summary & Manual Adjustment Boxes */}
-          <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <div>
-                <h4 className="text-sm font-bold text-slate-900">
-                  Lesson Hours Summary (Auto-Tracked)
-                </h4>
-                <p className="text-xs text-slate-500">
-                  Updates automatically when lessons are booked, confirmed delivered, or cancelled
-                  by the pupil. You can also adjust manually below.
+          {/* Clean Hours Strip: Delivered | Cancelled | Booked (Matching Reference Style) */}
+          <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 sm:p-5 space-y-4">
+            <div className="grid grid-cols-3 divide-x divide-slate-200 text-center">
+              <div className="px-2">
+                <p className="text-xl sm:text-2xl font-extrabold text-emerald-700">
+                  {Number(selectedPupil.hoursDelivered) || 0} hrs
                 </p>
+                <p className="text-xs font-semibold text-slate-500 mt-0.5">Delivered</p>
               </div>
+              <div className="px-2">
+                <p className="text-xl sm:text-2xl font-extrabold text-red-600">
+                  {Number(selectedPupil.hoursCancelled) || 0} hrs
+                </p>
+                <p className="text-xs font-semibold text-slate-500 mt-0.5">Cancelled</p>
+              </div>
+              <div className="px-2">
+                <p className="text-xl sm:text-2xl font-extrabold text-slate-900">
+                  {Number(selectedPupil.hoursBooked) || 0} hrs
+                </p>
+                <p className="text-xs font-semibold text-slate-500 mt-0.5">Booked</p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-3 border-t border-slate-200/80 text-xs">
+              <span className="text-slate-500">
+                Auto-updated when lessons are booked, confirmed delivered, or cancelled.
+              </span>
               <button
                 type="button"
-                onClick={() =>
-                  onUpdateAccount(selectedPupil.id, {
-                    hoursBooked: Math.max(0, Number(hoursBookedDraft) || 0),
-                    hoursDelivered: Math.max(0, Number(hoursDeliveredDraft) || 0),
-                    hoursCancelled: Math.max(0, Number(hoursCancelledDraft) || 0),
-                  })
-                }
-                className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold self-start sm:self-auto"
+                onClick={() => setEditingHours((prev) => !prev)}
+                className="font-bold text-slate-700 hover:text-slate-950 underline"
               >
-                Save Hours
+                {editingHours ? 'Hide Manual Adjustment' : 'Adjust Hours Manually'}
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="bg-white p-3.5 rounded-xl border border-emerald-200">
-                <label className="block text-[11px] font-extrabold uppercase tracking-wider text-emerald-700 mb-1">
-                  Hours Booked
-                </label>
-                <input
-                  type="number"
-                  step="0.5"
-                  min="0"
-                  value={hoursBookedDraft}
-                  onChange={(e) => setHoursBookedDraft(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-base"
-                />
+            {editingHours && (
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2">
+                <div className="bg-white p-3 rounded-xl border border-slate-200">
+                  <label className="block text-[11px] font-bold text-emerald-700 mb-1">
+                    Delivered (hrs)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    value={hoursDeliveredDraft}
+                    onChange={(e) => setHoursDeliveredDraft(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-sm"
+                  />
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-slate-200">
+                  <label className="block text-[11px] font-bold text-red-600 mb-1">
+                    Cancelled (hrs)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    value={hoursCancelledDraft}
+                    onChange={(e) => setHoursCancelledDraft(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-sm"
+                  />
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-slate-200">
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Booked (hrs)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    value={hoursBookedDraft}
+                    onChange={(e) => setHoursBookedDraft(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-sm"
+                  />
+                </div>
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onUpdateAccount(selectedPupil.id, {
+                        hoursDelivered: Math.max(0, Number(hoursDeliveredDraft) || 0),
+                        hoursCancelled: Math.max(0, Number(hoursCancelledDraft) || 0),
+                        hoursBooked: Math.max(0, Number(hoursBookedDraft) || 0),
+                      });
+                      setEditingHours(false);
+                    }}
+                    className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
+                  >
+                    Save Hours
+                  </button>
+                </div>
               </div>
-
-              <div className="bg-white p-3.5 rounded-xl border border-sky-200">
-                <label className="block text-[11px] font-extrabold uppercase tracking-wider text-sky-700 mb-1">
-                  Hours Delivered
-                </label>
-                <input
-                  type="number"
-                  step="0.5"
-                  min="0"
-                  value={hoursDeliveredDraft}
-                  onChange={(e) => setHoursDeliveredDraft(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-base"
-                />
-              </div>
-
-              <div className="bg-white p-3.5 rounded-xl border border-amber-200">
-                <label className="block text-[11px] font-extrabold uppercase tracking-wider text-amber-700 mb-1">
-                  Hours Cancelled
-                </label>
-                <input
-                  type="number"
-                  step="0.5"
-                  min="0"
-                  value={hoursCancelledDraft}
-                  onChange={(e) => setHoursCancelledDraft(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-base"
-                />
-              </div>
-            </div>
+            )}
           </div>
+
+          {/* Sub-View 0: Future Lessons & Past Lessons (Delivered in Green / Cancelled in Red) */}
+          {activeSubView === 'lessons' && (
+            <div className="space-y-4">
+              {/* Pill Toggle Matching Future Lessons / Past Lessons */}
+              <div className="grid grid-cols-2 p-1 rounded-full bg-slate-100 border border-slate-200 max-w-md mx-auto">
+                <button
+                  type="button"
+                  onClick={() => setLessonHistoryTab('future')}
+                  className={`py-2 px-4 rounded-full text-xs sm:text-sm font-bold transition-all ${
+                    lessonHistoryTab === 'future'
+                      ? 'bg-slate-900 text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Future Lessons ({pupilLessonsBreakdown.futureLessons.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLessonHistoryTab('past')}
+                  className={`py-2 px-4 rounded-full text-xs sm:text-sm font-bold transition-all ${
+                    lessonHistoryTab === 'past'
+                      ? 'bg-slate-900 text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Past Lessons ({pupilLessonsBreakdown.pastLessons.length})
+                </button>
+              </div>
+
+              {lessonHistoryTab === 'future' && (
+                <div className="space-y-2.5">
+                  {pupilLessonsBreakdown.futureLessons.length === 0 ? (
+                    <div className="p-8 rounded-2xl border border-slate-200 bg-slate-50/70 text-center text-sm text-slate-500">
+                      No future lessons booked for {selectedPupil.name}.
+                    </div>
+                  ) : (
+                    pupilLessonsBreakdown.futureLessons.map((l) => (
+                      <div
+                        key={l.id}
+                        className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                      >
+                        <div>
+                          <p className="text-sm font-bold text-slate-900">
+                            {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
+                          </p>
+                          <p className="text-xs text-slate-600 mt-0.5">
+                            <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
+                            <strong>Drop-off:</strong>{' '}
+                            {l.dropoffLocation || l.dropoffArea || l.pickupArea}
+                          </p>
+                          {l.focusTopic && (
+                            <p className="text-xs text-slate-500 mt-0.5">Focus: {l.focusTopic}</p>
+                          )}
+                        </div>
+                        <span className="text-xs font-extrabold uppercase text-sky-700 self-start sm:self-center">
+                          Booked ({((Number(l.durationMinutes) || 60) / 60).toFixed(1)} hrs)
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {lessonHistoryTab === 'past' && (
+                <div className="space-y-2.5">
+                  {pupilLessonsBreakdown.pastLessons.length === 0 ? (
+                    <div className="p-8 rounded-2xl border border-slate-200 bg-slate-50/70 text-center text-sm text-slate-500">
+                      No previous lessons recorded for {selectedPupil.name}.
+                    </div>
+                  ) : (
+                    pupilLessonsBreakdown.pastLessons.map((l) => {
+                      const isCancelled = l.status === 'cancelled' || l.status === 'declined';
+                      const isDelivered = l.delivered || l.status === 'completed';
+
+                      return (
+                        <div
+                          key={l.id}
+                          className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                        >
+                          <div>
+                            <p className="text-sm font-bold text-slate-900">
+                              {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
+                            </p>
+                            <p className="text-xs text-slate-600 mt-0.5">
+                              <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
+                              <strong>Drop-off:</strong>{' '}
+                              {l.dropoffLocation || l.dropoffArea || l.pickupArea}
+                            </p>
+                          </div>
+
+                          <div className="self-start sm:self-center">
+                            {isCancelled ? (
+                              <span className="text-xs sm:text-sm font-extrabold text-red-600">
+                                Cancelled
+                              </span>
+                            ) : isDelivered ? (
+                              <span className="text-xs sm:text-sm font-extrabold text-emerald-600">
+                                Delivered
+                              </span>
+                            ) : (
+                              <span className="text-xs font-bold text-amber-700">
+                                Awaiting Delivery Confirmation
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* DVLA Driving Licence Details & Checks */}
           <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
