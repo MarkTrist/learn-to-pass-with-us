@@ -550,15 +550,23 @@ const computeSlotAvailability = ({
     });
   });
 
-  // 2. Manual instructor unavailability blocks
+  // 2. Manual instructor unavailability blocks (1 hour before and 1 hour after timed appointments)
   unavailability
     .filter((u) => normalizeDateStr(u.date) === targetDate)
     .forEach((u) => {
+      const startWithBuffer = u.allDay
+        ? 0
+        : Math.max(0, timeToMinutes(u.startTime || '00:00') - 60);
+      const endWithBuffer = u.allDay
+        ? 24 * 60
+        : Math.min(24 * 60, timeToMinutes(u.endTime || '23:59') + 60);
       blockedIntervals.push({
         type: 'unavailable',
-        start: u.allDay ? 0 : timeToMinutes(u.startTime || '00:00'),
-        end: u.allDay ? 24 * 60 : timeToMinutes(u.endTime || '23:59'),
-        label: u.reason || 'Instructor Unavailable',
+        start: startWithBuffer,
+        end: endWithBuffer,
+        label: u.allDay
+          ? u.reason || 'Instructor Unavailable'
+          : `${u.reason || 'Instructor Unavailable'} (+1hr buffer)`,
       });
     });
 
@@ -4439,15 +4447,20 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
       unavailability
         .filter((u) => normalizeDateStr(u.date) >= today)
         .forEach((u) => {
-          const startMins = u.allDay ? 0 : timeToMinutes(u.startTime || '09:00');
+          const rawStartMins = u.allDay ? 0 : timeToMinutes(u.startTime || '09:00');
+          const rawEndMins = u.allDay ? 23 * 60 + 59 : timeToMinutes(u.endTime || '17:00');
+          const bufStart = Math.max(0, rawStartMins - 60);
+          const bufEnd = Math.min(24 * 60, rawEndMins + 60);
           combined.push({
             id: `unav_${u.id}`,
             kind: 'unavailable',
             date: normalizeDateStr(u.date),
-            sortMinutes: startMins,
+            sortMinutes: rawStartMins,
             timeLabel: u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`,
             title: u.reason || 'Personal Unavailability',
-            subtitle: 'Blocked in diary',
+            subtitle: u.allDay
+              ? 'Full day blocked in diary'
+              : `Diary buffer blocked: ${minutesToTime(bufStart)} – ${minutesToTime(bufEnd)}`,
             badge: 'TIME OFF',
           });
         });
@@ -4654,16 +4667,27 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
           {dayUnavailability.length > 0 && (
             <div className="space-y-2">
               <div className="text-xs font-bold uppercase tracking-wider text-amber-600">
-                Personal Unavailability
+                Personal Unavailability (+1hr Pre/Post Buffer)
               </div>
-              {dayUnavailability.map((u) => (
-                <div
-                  key={u.id}
-                  className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900"
-                >
-                  {u.reason} — {u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`}
-                </div>
-              ))}
+              {dayUnavailability.map((u) => {
+                const bufStart = minutesToTime(
+                  Math.max(0, timeToMinutes(u.startTime || '09:00') - 60)
+                );
+                const bufEnd = minutesToTime(
+                  Math.min(24 * 60, timeToMinutes(u.endTime || '17:00') + 60)
+                );
+                return (
+                  <div
+                    key={u.id}
+                    className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900"
+                  >
+                    {u.reason} —{' '}
+                    {u.allDay
+                      ? 'All Day'
+                      : `${u.startTime} – ${u.endTime} (Blocked: ${bufStart} – ${bufEnd})`}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -6685,7 +6709,7 @@ function AccountAndCalendarSettingsView({
                 Block Out Holidays / Personal Unavailability
               </h2>
               <p className="text-xs text-slate-600">
-                Choose a Start Date and End Date to block out a single day or an entire holiday range at once.
+                Choose a Start Date and End Date to block out a single day or an entire holiday range at once. Timed appointments automatically block <strong>1 hour before</strong> and <strong>1 hour after</strong>.
               </p>
             </div>
 
