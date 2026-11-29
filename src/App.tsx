@@ -856,6 +856,10 @@ export default function App() {
     emailjsTemplateId: '',
     emailjsPublicKey: '',
     termsAndConditions: DEFAULT_TERMS_AND_CONDITIONS,
+    price1hr: 38,
+    price1_5hr: 55,
+    price2hr: 72,
+    priceBlock10: 350,
   });
 
   const [currentUserId, setCurrentUserId] = useState(() => {
@@ -865,6 +869,7 @@ export default function App() {
       return null;
     }
   });
+  const [justSignedUp, setJustSignedUp] = useState(false);
   const [activeTab, setActiveTab] = useState('dashboard');
   const [selectedChatPupilId, setSelectedChatPupilId] = useState(null);
   const [toastMsg, setToastMsg] = useState('');
@@ -1009,6 +1014,7 @@ export default function App() {
     if (!match) {
       return 'No matching account found. Check your email/password or sign up for a new account.';
     }
+    setJustSignedUp(false);
     setCurrentUserId(match.id);
     setActiveTab('dashboard');
     try {
@@ -1068,6 +1074,7 @@ export default function App() {
         localStorage.setItem('ltpwu_user_id', localId);
       } catch (_) {}
     }
+    setJustSignedUp(formData.role === 'pupil');
     setActiveTab('dashboard');
     showToast(`Welcome to ${SCHOOL_NAME}, ${newAccount.name}!`);
     return '';
@@ -1086,10 +1093,12 @@ export default function App() {
         prev.map((a) => (a.id === currentUser.id ? { ...a, ...updates } : a))
       );
     }
+    setJustSignedUp(false);
     showToast('Terms & Conditions accepted. Welcome to your portal!');
   };
 
   const handleLogout = () => {
+    setJustSignedUp(false);
     setCurrentUserId(null);
     setActiveTab('dashboard');
     try {
@@ -1134,12 +1143,10 @@ export default function App() {
         prev.map((a) => (a.id === currentUser.id ? { ...a, ...updatedHours } : a))
       );
     }
-    showToast(
-      `Lesson booked & confirmed for ${formatDisplayDate(newLesson.date)} at ${newLesson.startTime}!`
-    );
+    showToast(`Lesson booked & confirmed for ${formatDisplayDate(bookingData.date)} at ${bookingData.startTime}!`);
   };
 
-  const handleMarkLessonDelivered = async (lessonId) => {
+  const handleMarkLessonDelivered = async (lessonId, lessonNotes = '') => {
     const lesson = lessons.find((l) => l.id === lessonId);
     if (!lesson || lesson.delivered) return;
     const lessonHours = Number(((Number(lesson.durationMinutes) || 60) / 60).toFixed(2));
@@ -1150,11 +1157,13 @@ export default function App() {
       Number(((Number(pupil?.hoursBooked) || 0) - lessonHours).toFixed(2))
     );
     const nextDelivered = Number(((Number(pupil?.hoursDelivered) || 0) + lessonHours).toFixed(2));
+    const cleanNote = String(lessonNotes || '').trim();
 
     if (hasRealFirebaseConfig && dbInstance) {
       await updateDoc(doc(dbInstance, 'lessons', lessonId), {
         status: 'completed',
         delivered: true,
+        instructorNote: cleanNote,
         deliveredAt: new Date().toISOString(),
       });
       if (pupil) {
@@ -1166,7 +1175,9 @@ export default function App() {
     } else {
       setLessons((prev) =>
         prev.map((l) =>
-          l.id === lessonId ? { ...l, status: 'completed', delivered: true } : l
+          l.id === lessonId
+            ? { ...l, status: 'completed', delivered: true, instructorNote: cleanNote }
+            : l
         )
       );
       if (pupil) {
@@ -1428,7 +1439,7 @@ export default function App() {
     );
   }
 
-  if (currentUser.role === 'pupil' && !currentUser.termsAccepted) {
+  if (currentUser.role === 'pupil' && justSignedUp && !currentUser.termsAccepted) {
     return (
       <TermsSplashModal
         pupilName={currentUser.name}
@@ -1559,19 +1570,27 @@ export default function App() {
             rotaEvents={rotaEvents}
             settings={schoolSettings}
             onCreateBookingRequest={handleCreateBookingRequest}
-            onCancelLesson={(lessonId) => handleCancelLesson(lessonId, 'pupil')}
+            onCancelLesson={(id) => handleCancelLesson(id, 'pupil')}
             onConfirm24hAttendance={handleConfirm24hAttendance}
             onGoToSettings={() => setActiveTab('settings')}
           />
         )}
 
-        {activeTab === 'diary' && (
+        {activeTab === 'diary' && isInstructor && (
           <GoogleStyleDiaryView
             isInstructor={isInstructor}
             currentUser={currentUser}
             lessons={lessons}
             unavailability={unavailability}
             rotaEvents={rotaEvents}
+          />
+        )}
+
+        {activeTab === 'diary' && !isInstructor && (
+          <PupilDiaryAndCostsView
+            currentUser={currentUser}
+            lessons={lessons}
+            settings={schoolSettings}
           />
         )}
 
@@ -1945,6 +1964,8 @@ function InstructorDashboardView({
   onUpdateLessonStatus,
   onMarkLessonDelivered,
 }) {
+  const [lessonNotesMap, setLessonNotesMap] = useState({});
+
   const upcomingConfirmed = useMemo(() => {
     const today = getTodayDateStr();
     return lessons
@@ -2000,44 +2021,56 @@ function InstructorDashboardView({
             Awaiting Delivery Confirmation
           </h2>
           <p className="text-xs text-slate-500 mb-4">
-            Confirm once these lessons have taken place to move them from Hours Booked to Hours
-            Delivered.
+            Confirm once these lessons have taken place (and add optional feedback notes shown on
+            the pupil’s Diary).
           </p>
           <div className="space-y-3">
             {pastUndelivered.map((l) => (
               <div
                 key={l.id}
-                className="p-4 rounded-xl border border-amber-200 bg-amber-50/60 flex flex-col md:flex-row md:items-center md:justify-between gap-4"
+                className="p-4 rounded-xl border border-amber-200 bg-amber-50/60 space-y-3"
               >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-slate-900">{l.pupilName}</span>
-                    <span className="text-xs px-2 py-0.5 rounded-full bg-amber-200 text-amber-900 font-bold">
-                      {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                    </span>
+                <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-slate-900">{l.pupilName}</span>
+                      <span className="text-xs px-2 py-0.5 rounded-full bg-amber-200 text-amber-900 font-bold">
+                        {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-700">
+                      <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
+                      <strong>Drop-off:</strong> {l.dropoffLocation || l.dropoffArea || l.pickupArea}
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-700">
-                    <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
-                    <strong>Drop-off:</strong> {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                  </p>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onMarkLessonDelivered(l.id, lessonNotesMap[l.id] || '')}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                    >
+                      ✓ Confirm Delivered
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateLessonStatus(l.id, 'cancelled')}
+                      className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onMarkLessonDelivered(l.id)}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
-                  >
-                    ✓ Confirm Delivered
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateLessonStatus(l.id, 'cancelled')}
-                    className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold"
-                  >
-                    Cancel
-                  </button>
-                </div>
+                <input
+                  type="text"
+                  value={lessonNotesMap[l.id] || ''}
+                  onChange={(e) =>
+                    setLessonNotesMap((prev) => ({ ...prev, [l.id]: e.target.value }))
+                  }
+                  placeholder="Optional lesson notes for pupil's Diary (e.g. Great clutch control on hill starts)..."
+                  className="w-full px-3 py-2 rounded-xl border border-amber-300 bg-white text-slate-900 text-xs"
+                />
               </div>
             ))}
           </div>
@@ -2065,51 +2098,63 @@ function InstructorDashboardView({
             {upcomingConfirmed.map((l) => (
               <div
                 key={l.id}
-                className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col md:flex-row md:items-center md:justify-between gap-4"
+                className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3"
               >
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-bold text-slate-900">{l.pupilName}</span>
-                    <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
-                      {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                    </span>
-                    {l.pupilConfirmed24h && (
-                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold">
-                        ✓ Pupil Confirmed 24h
+                <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-slate-900">{l.pupilName}</span>
+                      <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
+                        {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
                       </span>
-                    )}
+                      {l.pupilConfirmed24h && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold">
+                          ✓ Pupil Confirmed 24h
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-700">
+                      <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
+                      <strong>Drop-off:</strong> {l.dropoffLocation || l.dropoffArea || l.pickupArea}
+                    </p>
+                    <p className="text-xs text-slate-500">Focus: {l.focusTopic}</p>
                   </div>
-                  <p className="text-xs text-slate-700">
-                    <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
-                    <strong>Drop-off:</strong> {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                  </p>
-                  <p className="text-xs text-slate-500">Focus: {l.focusTopic}</p>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onMarkLessonDelivered(l.id, lessonNotesMap[l.id] || '')}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                    >
+                      ✓ Mark Delivered
+                    </button>
+                    <a
+                      href={buildGoogleCalendarUrl(l)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-bold"
+                    >
+                      + Google Cal
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateLessonStatus(l.id, 'cancelled')}
+                      className="px-3 py-1.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-600 text-xs font-bold"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onMarkLessonDelivered(l.id)}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
-                  >
-                    ✓ Mark Delivered
-                  </button>
-                  <a
-                    href={buildGoogleCalendarUrl(l)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-bold"
-                  >
-                    + Google Cal
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateLessonStatus(l.id, 'cancelled')}
-                    className="px-3 py-1.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-600 text-xs font-bold"
-                  >
-                    Cancel
-                  </button>
-                </div>
+                <input
+                  type="text"
+                  value={lessonNotesMap[l.id] || ''}
+                  onChange={(e) =>
+                    setLessonNotesMap((prev) => ({ ...prev, [l.id]: e.target.value }))
+                  }
+                  placeholder="Optional lesson note to attach when marking delivered..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-slate-900 text-xs"
+                />
               </div>
             ))}
           </div>
@@ -2836,7 +2881,277 @@ function GoogleStyleDiaryView({
 }
 
 // ---------------------------------------------------------------------------
-// 12. INSTRUCTOR PUPILS DIRECTORY (LIST -> 3 ACTION BUTTONS + LICENCE & HOURS)
+// 11B. PUPIL DIARY, HOURS & LESSON COSTS VIEW
+// ---------------------------------------------------------------------------
+function PupilDiaryAndCostsView({ currentUser, lessons, settings }) {
+  const [diarySubTab, setDiarySubTab] = useState('booked'); // 'booked' | 'previous' | 'cancelled'
+
+  const getLessonPrice = (durationMins) => {
+    const mins = Number(durationMins) || 60;
+    if (mins === 90) return Number(settings.price1_5hr) || 55;
+    if (mins === 120) return Number(settings.price2hr) || 72;
+    return Number(settings.price1hr) || 38;
+  };
+
+  const { bookedLessons, previousLessons, cancelledLessons, completedCost, bookedCost } =
+    useMemo(() => {
+      const mine = lessons.filter((l) => l.pupilId === currentUser.id);
+      const booked = mine
+        .filter((l) => l.status === 'confirmed' && !l.delivered)
+        .sort((a, b) =>
+          `${normalizeDateStr(a.date)} ${a.startTime}`.localeCompare(
+            `${normalizeDateStr(b.date)} ${b.startTime}`
+          )
+        );
+      const previous = mine
+        .filter((l) => l.delivered || l.status === 'completed')
+        .sort((a, b) =>
+          `${normalizeDateStr(b.date)} ${b.startTime}`.localeCompare(
+            `${normalizeDateStr(a.date)} ${a.startTime}`
+          )
+        );
+      const cancelled = mine
+        .filter((l) => l.status === 'cancelled' || l.status === 'declined')
+        .sort((a, b) =>
+          `${normalizeDateStr(b.date)} ${b.startTime}`.localeCompare(
+            `${normalizeDateStr(a.date)} ${a.startTime}`
+          )
+        );
+
+      const spent = previous.reduce((sum, l) => sum + getLessonPrice(l.durationMinutes), 0);
+      const upcoming = booked.reduce((sum, l) => sum + getLessonPrice(l.durationMinutes), 0);
+
+      return {
+        bookedLessons: booked,
+        previousLessons: previous,
+        cancelledLessons: cancelled,
+        completedCost: spent,
+        bookedCost: upcoming,
+      };
+    }, [lessons, currentUser.id, settings]);
+
+  const hoursCompleted = Number(currentUser.hoursDelivered) || 0;
+  const hoursBooked = Number(currentUser.hoursBooked) || 0;
+
+  return (
+    <div className="space-y-6">
+      {/* Hours & Lesson Cost Summary Strip */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 shadow-sm space-y-4">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 text-center">
+          <div className="pt-2 sm:pt-0">
+            <p className="text-2xl font-extrabold text-emerald-700">{hoursCompleted} hrs</p>
+            <p className="text-xs font-semibold text-slate-500 mt-0.5">Hours Completed</p>
+          </div>
+          <div className="pt-2 sm:pt-0">
+            <p className="text-2xl font-extrabold text-slate-900">{hoursBooked} hrs</p>
+            <p className="text-xs font-semibold text-slate-500 mt-0.5">Hours Booked</p>
+          </div>
+          <div className="pt-2 sm:pt-0">
+            <p className="text-2xl font-extrabold text-emerald-700">
+              £{completedCost.toFixed(2)}
+            </p>
+            <p className="text-xs font-semibold text-slate-500 mt-0.5">
+              Completed Lessons Cost
+            </p>
+          </div>
+          <div className="pt-2 sm:pt-0">
+            <p className="text-2xl font-extrabold text-sky-700">£{bookedCost.toFixed(2)}</p>
+            <p className="text-xs font-semibold text-slate-500 mt-0.5">
+              Upcoming Booked Cost
+            </p>
+          </div>
+        </div>
+
+        {/* Instructor Lesson Rates Reference Bar */}
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <span className="font-bold text-slate-700">Current Lesson Rates:</span>
+          <div className="flex flex-wrap gap-2">
+            <span className="px-2.5 py-1 rounded-lg bg-slate-100 font-semibold">
+              1 hr: £{Number(settings.price1hr || 38).toFixed(2)}
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-slate-100 font-semibold">
+              1.5 hrs: £{Number(settings.price1_5hr || 55).toFixed(2)}
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-slate-100 font-semibold">
+              2 hrs: £{Number(settings.price2hr || 72).toFixed(2)}
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
+              10-Lesson Block: £{Number(settings.priceBlock10 || 350).toFixed(2)}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* 3 Segmented Action Buttons: Lessons Booked | Previous Lessons | Cancelled Lessons */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
+        <div className="grid grid-cols-3 gap-2 p-1.5 rounded-2xl bg-slate-100 border border-slate-200">
+          <button
+            type="button"
+            onClick={() => setDiarySubTab('booked')}
+            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-all ${
+              diarySubTab === 'booked'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <span>Lessons Booked</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/20">
+              {bookedLessons.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setDiarySubTab('previous')}
+            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-all ${
+              diarySubTab === 'previous'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <span>Previous Lessons</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/20">
+              {previousLessons.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setDiarySubTab('cancelled')}
+            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-all ${
+              diarySubTab === 'cancelled'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <span>Cancelled Lessons</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/20">
+              {cancelledLessons.length}
+            </span>
+          </button>
+        </div>
+
+        {/* Tab 1: Lessons Booked */}
+        {diarySubTab === 'booked' && (
+          <div className="space-y-3">
+            {bookedLessons.length === 0 ? (
+              <p className="text-sm text-slate-500 text-center py-8">
+                No upcoming lessons booked right now.
+              </p>
+            ) : (
+              bookedLessons.map((l) => (
+                <div
+                  key={l.id}
+                  className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                >
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">
+                      {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
+                      <strong>Drop-off:</strong>{' '}
+                      {l.dropoffLocation || l.dropoffArea || l.pickupArea}
+                    </p>
+                    {l.focusTopic && (
+                      <p className="text-xs text-slate-500 mt-0.5">Focus: {l.focusTopic}</p>
+                    )}
+                  </div>
+                  <div className="text-left sm:text-right">
+                    <span className="text-xs font-extrabold text-sky-700 block">
+                      Booked • £{getLessonPrice(l.durationMinutes).toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* Tab 2: Previous Lessons (with Instructor Notes) */}
+        {diarySubTab === 'previous' && (
+          <div className="space-y-3">
+            {previousLessons.length === 0 ? (
+              <p className="text-sm text-slate-500 text-center py-8">
+                No completed lessons recorded yet.
+              </p>
+            ) : (
+              previousLessons.map((l) => (
+                <div
+                  key={l.id}
+                  className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-bold text-slate-900">
+                        {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
+                      </p>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
+                        <strong>Drop-off:</strong>{' '}
+                        {l.dropoffLocation || l.dropoffArea || l.pickupArea}
+                      </p>
+                    </div>
+                    <span className="text-xs sm:text-sm font-extrabold text-emerald-600">
+                      Completed • £{getLessonPrice(l.durationMinutes).toFixed(2)}
+                    </span>
+                  </div>
+
+                  {/* Instructor Notes Section for this Lesson */}
+                  <div className="p-3 rounded-xl bg-white border border-slate-200">
+                    <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                      Instructor Notes
+                    </p>
+                    <p className="text-xs text-slate-700 mt-1">
+                      {l.instructorNote
+                        ? l.instructorNote
+                        : 'No specific notes added for this lesson.'}
+                    </p>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* Tab 3: Cancelled Lessons */}
+        {diarySubTab === 'cancelled' && (
+          <div className="space-y-3">
+            {cancelledLessons.length === 0 ? (
+              <p className="text-sm text-slate-500 text-center py-8">
+                No cancelled lessons on your record.
+              </p>
+            ) : (
+              cancelledLessons.map((l) => (
+                <div
+                  key={l.id}
+                  className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                >
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">
+                      {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
+                      <strong>Drop-off:</strong>{' '}
+                      {l.dropoffLocation || l.dropoffArea || l.pickupArea}
+                    </p>
+                  </div>
+                  <span className="text-xs sm:text-sm font-extrabold text-red-600">
+                    Cancelled
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 12. INSTRUCTOR PUPILS DIRECTORY (HOURS, LESSONS, ADDRESSES, LICENCE & SYLLABUS)
 // ---------------------------------------------------------------------------
 function InstructorPupilsDirectoryView({
   accounts,
@@ -2849,8 +3164,8 @@ function InstructorPupilsDirectoryView({
 }) {
   const pupils = useMemo(() => accounts.filter((acc) => acc.role === 'pupil'), [accounts]);
   const [selectedPupilId, setSelectedPupilId] = useState(null);
-  const [activeSubView, setActiveSubView] = useState('lessons'); // 'lessons' | 'addresses' | 'syllabus'
-  const [lessonHistoryTab, setLessonHistoryTab] = useState('future'); // 'future' | 'past'
+  const [activeSubView, setActiveSubView] = useState('lessons');
+  const [lessonFilterTab, setLessonFilterTab] = useState('future');
   const [editingHours, setEditingHours] = useState(false);
 
   const selectedPupil = useMemo(
@@ -2858,63 +3173,58 @@ function InstructorPupilsDirectoryView({
     [pupils, selectedPupilId]
   );
 
-  const [licenceNumber, setLicenceNumber] = useState('');
-  const [licenceExpiryDate, setLicenceExpiryDate] = useState('');
-  const [dvlaCheckCode, setDvlaCheckCode] = useState('');
-  const [glassesRequired, setGlassesRequired] = useState(false);
-  const [licenceVerified, setLicenceVerified] = useState(false);
+  const [hoursDraft, setHoursDraft] = useState({
+    hoursDelivered: 0,
+    hoursCancelled: 0,
+    hoursBooked: 0,
+  });
 
-  const [hoursBookedDraft, setHoursBookedDraft] = useState('0');
-  const [hoursDeliveredDraft, setHoursDeliveredDraft] = useState('0');
-  const [hoursCancelledDraft, setHoursCancelledDraft] = useState('0');
+  const [licenceDraft, setLicenceDraft] = useState({
+    licenceNumber: '',
+    licenceExpiryDate: '',
+    dvlaCheckCode: '',
+    glassesRequired: false,
+    licenceVerified: false,
+  });
 
   useEffect(() => {
-    if (!selectedPupil) return;
-    setLicenceNumber(selectedPupil.licenceNumber || '');
-    setLicenceExpiryDate(selectedPupil.licenceExpiryDate || '');
-    setDvlaCheckCode(selectedPupil.dvlaCheckCode || '');
-    setGlassesRequired(Boolean(selectedPupil.glassesRequired));
-    setLicenceVerified(Boolean(selectedPupil.licenceVerified));
-    setHoursBookedDraft(String(Number(selectedPupil.hoursBooked) || 0));
-    setHoursDeliveredDraft(String(Number(selectedPupil.hoursDelivered) || 0));
-    setHoursCancelledDraft(String(Number(selectedPupil.hoursCancelled) || 0));
-    setEditingHours(false);
-  }, [
-    selectedPupil?.id,
-    selectedPupil?.licenceNumber,
-    selectedPupil?.licenceExpiryDate,
-    selectedPupil?.dvlaCheckCode,
-    selectedPupil?.glassesRequired,
-    selectedPupil?.licenceVerified,
-    selectedPupil?.hoursBooked,
-    selectedPupil?.hoursDelivered,
-    selectedPupil?.hoursCancelled,
-  ]);
+    if (selectedPupil) {
+      setHoursDraft({
+        hoursDelivered: Number(selectedPupil.hoursDelivered) || 0,
+        hoursCancelled: Number(selectedPupil.hoursCancelled) || 0,
+        hoursBooked: Number(selectedPupil.hoursBooked) || 0,
+      });
+      setLicenceDraft({
+        licenceNumber: selectedPupil.licenceNumber || '',
+        licenceExpiryDate: selectedPupil.licenceExpiryDate || '',
+        dvlaCheckCode: selectedPupil.dvlaCheckCode || '',
+        glassesRequired: Boolean(selectedPupil.glassesRequired),
+        licenceVerified: Boolean(selectedPupil.licenceVerified),
+      });
+      setEditingHours(false);
+    }
+  }, [selectedPupil]);
 
-  const pupilLessonsBreakdown = useMemo(() => {
+  const { futureLessons, pastLessons } = useMemo(() => {
     if (!selectedPupil) return { futureLessons: [], pastLessons: [] };
     const today = getTodayDateStr();
-    const allForPupil = lessons.filter((l) => l.pupilId === selectedPupil.id);
+    const pupilLessons = lessons.filter((l) => l.pupilId === selectedPupil.id);
 
-    const futureLessons = allForPupil
-      .filter(
-        (l) =>
-          l.status === 'confirmed' &&
-          !l.delivered &&
-          normalizeDateStr(l.date) >= today
-      )
+    const future = pupilLessons
+      .filter((l) => l.status === 'confirmed' && !l.delivered && normalizeDateStr(l.date) >= today)
       .sort((a, b) =>
         `${normalizeDateStr(a.date)} ${a.startTime}`.localeCompare(
           `${normalizeDateStr(b.date)} ${b.startTime}`
         )
       );
 
-    const pastLessons = allForPupil
+    const past = pupilLessons
       .filter(
         (l) =>
           l.delivered ||
           l.status === 'completed' ||
           l.status === 'cancelled' ||
+          l.status === 'declined' ||
           normalizeDateStr(l.date) < today
       )
       .sort((a, b) =>
@@ -2923,7 +3233,7 @@ function InstructorPupilsDirectoryView({
         )
       );
 
-    return { futureLessons, pastLessons };
+    return { futureLessons: future, pastLessons: past };
   }, [lessons, selectedPupil]);
 
   const calculateProgressPct = (pupil) => {
@@ -2946,8 +3256,8 @@ function InstructorPupilsDirectoryView({
         <div>
           <h2 className="text-xl font-bold text-slate-900">Pupil Directory</h2>
           <p className="text-sm text-slate-500 mt-1">
-            Click on a pupil below to view their hours delivered, cancelled &amp; booked, upcoming
-            and past lessons, pick-up/drop-off addresses, licence checks, or syllabus progress.
+            Click on a pupil below to view their delivered/cancelled/booked hours, upcoming and
+            past lessons, addresses, driving licence verification, or syllabus progress.
           </p>
         </div>
         <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 self-start sm:self-auto">
@@ -2965,9 +3275,6 @@ function InstructorPupilsDirectoryView({
           {pupils.map((pupil) => {
             const isSelected = pupil.id === selectedPupilId;
             const pct = calculateProgressPct(pupil);
-            const upcomingCount = lessons.filter(
-              (l) => l.pupilId === pupil.id && l.status === 'confirmed'
-            ).length;
 
             return (
               <button
@@ -2976,6 +3283,7 @@ function InstructorPupilsDirectoryView({
                 onClick={() => {
                   setSelectedPupilId(pupil.id);
                   setActiveSubView('lessons');
+                  setLessonFilterTab('future');
                 }}
                 className={`text-left p-5 rounded-2xl border transition-all ${
                   isSelected
@@ -3048,8 +3356,8 @@ function InstructorPupilsDirectoryView({
                       isSelected ? 'text-slate-300' : 'text-slate-500'
                     }`}
                   >
-                    <span>DVSA Syllabus</span>
-                    <span>{upcomingCount} upcoming lesson(s)</span>
+                    <span>Delivered: {Number(pupil.hoursDelivered) || 0} hrs</span>
+                    <span>Booked: {Number(pupil.hoursBooked) || 0} hrs</span>
                   </div>
                 </div>
               </button>
@@ -3071,11 +3379,11 @@ function InstructorPupilsDirectoryView({
               </p>
             </div>
 
-            <div className="flex flex-wrap gap-2.5">
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() => setActiveSubView('lessons')}
-                className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition-colors ${
+                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
                   activeSubView === 'lessons'
                     ? 'bg-slate-900 text-white border-slate-900'
                     : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -3087,7 +3395,7 @@ function InstructorPupilsDirectoryView({
               <button
                 type="button"
                 onClick={() => setActiveSubView('addresses')}
-                className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition-colors ${
+                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
                   activeSubView === 'addresses'
                     ? 'bg-slate-900 text-white border-slate-900'
                     : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -3098,8 +3406,20 @@ function InstructorPupilsDirectoryView({
 
               <button
                 type="button"
+                onClick={() => setActiveSubView('licence')}
+                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
+                  activeSubView === 'licence'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                Driving Licence
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveSubView('syllabus')}
-                className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition-colors ${
+                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
                   activeSubView === 'syllabus'
                     ? 'bg-slate-900 text-white border-slate-900'
                     : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -3111,29 +3431,28 @@ function InstructorPupilsDirectoryView({
               <button
                 type="button"
                 onClick={() => onMessagePupil(selectedPupil.id)}
-                className="px-4 py-2.5 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors shadow-sm"
+                className="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors shadow-sm"
               >
                 Send Message →
               </button>
             </div>
           </div>
 
-          {/* Clean Hours Strip: Delivered | Cancelled | Booked (Matching Reference Style) */}
-          <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 sm:p-5 space-y-4">
-            <div className="grid grid-cols-3 divide-x divide-slate-200 text-center">
-              <div className="px-2">
-                <p className="text-xl sm:text-2xl font-extrabold text-emerald-700">
+          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
+            <div className="grid grid-cols-3 gap-4 divide-x divide-slate-200 text-center">
+              <div>
+                <p className="text-xl sm:text-2xl font-extrabold text-slate-900">
                   {Number(selectedPupil.hoursDelivered) || 0} hrs
                 </p>
                 <p className="text-xs font-semibold text-slate-500 mt-0.5">Delivered</p>
               </div>
-              <div className="px-2">
-                <p className="text-xl sm:text-2xl font-extrabold text-red-600">
+              <div>
+                <p className="text-xl sm:text-2xl font-extrabold text-slate-900">
                   {Number(selectedPupil.hoursCancelled) || 0} hrs
                 </p>
                 <p className="text-xs font-semibold text-slate-500 mt-0.5">Cancelled</p>
               </div>
-              <div className="px-2">
+              <div>
                 <p className="text-xl sm:text-2xl font-extrabold text-slate-900">
                   {Number(selectedPupil.hoursBooked) || 0} hrs
                 </p>
@@ -3141,48 +3460,55 @@ function InstructorPupilsDirectoryView({
               </div>
             </div>
 
-            <div className="flex items-center justify-between pt-3 border-t border-slate-200/80 text-xs">
-              <span className="text-slate-500">
-                Auto-updated when lessons are booked, confirmed delivered, or cancelled.
-              </span>
+            <div className="mt-3 pt-3 border-t border-slate-200/80 flex justify-end">
               <button
                 type="button"
                 onClick={() => setEditingHours((prev) => !prev)}
-                className="font-bold text-slate-700 hover:text-slate-950 underline"
+                className="text-xs font-bold text-slate-600 hover:text-slate-900 underline"
               >
-                {editingHours ? 'Hide Manual Adjustment' : 'Adjust Hours Manually'}
+                {editingHours ? 'Cancel Manual Adjustment' : 'Adjust Hours Manually'}
               </button>
             </div>
 
             {editingHours && (
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2">
-                <div className="bg-white p-3 rounded-xl border border-slate-200">
-                  <label className="block text-[11px] font-bold text-emerald-700 mb-1">
+              <div className="mt-3 pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
                     Delivered (hrs)
                   </label>
                   <input
                     type="number"
                     step="0.5"
                     min="0"
-                    value={hoursDeliveredDraft}
-                    onChange={(e) => setHoursDeliveredDraft(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-sm"
+                    value={hoursDraft.hoursDelivered}
+                    onChange={(e) =>
+                      setHoursDraft({
+                        ...hoursDraft,
+                        hoursDelivered: Number(e.target.value),
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold"
                   />
                 </div>
-                <div className="bg-white p-3 rounded-xl border border-slate-200">
-                  <label className="block text-[11px] font-bold text-red-600 mb-1">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
                     Cancelled (hrs)
                   </label>
                   <input
                     type="number"
                     step="0.5"
                     min="0"
-                    value={hoursCancelledDraft}
-                    onChange={(e) => setHoursCancelledDraft(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-sm"
+                    value={hoursDraft.hoursCancelled}
+                    onChange={(e) =>
+                      setHoursDraft({
+                        ...hoursDraft,
+                        hoursCancelled: Number(e.target.value),
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold"
                   />
                 </div>
-                <div className="bg-white p-3 rounded-xl border border-slate-200">
+                <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
                     Booked (hrs)
                   </label>
@@ -3190,68 +3516,65 @@ function InstructorPupilsDirectoryView({
                     type="number"
                     step="0.5"
                     min="0"
-                    value={hoursBookedDraft}
-                    onChange={(e) => setHoursBookedDraft(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-sm"
+                    value={hoursDraft.hoursBooked}
+                    onChange={(e) =>
+                      setHoursDraft({
+                        ...hoursDraft,
+                        hoursBooked: Number(e.target.value),
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold"
                   />
                 </div>
-                <div className="flex items-end">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onUpdateAccount(selectedPupil.id, {
-                        hoursDelivered: Math.max(0, Number(hoursDeliveredDraft) || 0),
-                        hoursCancelled: Math.max(0, Number(hoursCancelledDraft) || 0),
-                        hoursBooked: Math.max(0, Number(hoursBookedDraft) || 0),
-                      });
-                      setEditingHours(false);
-                    }}
-                    className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
-                  >
-                    Save Hours
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await onUpdateAccount(selectedPupil.id, hoursDraft);
+                    setEditingHours(false);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                >
+                  Save Hours
+                </button>
               </div>
             )}
           </div>
 
-          {/* Sub-View 0: Future Lessons & Past Lessons (Delivered in Green / Cancelled in Red) */}
           {activeSubView === 'lessons' && (
             <div className="space-y-4">
-              {/* Pill Toggle Matching Future Lessons / Past Lessons */}
               <div className="grid grid-cols-2 p-1 rounded-full bg-slate-100 border border-slate-200 max-w-md mx-auto">
                 <button
                   type="button"
-                  onClick={() => setLessonHistoryTab('future')}
+                  onClick={() => setLessonFilterTab('future')}
                   className={`py-2 px-4 rounded-full text-xs sm:text-sm font-bold transition-all ${
-                    lessonHistoryTab === 'future'
+                    lessonFilterTab === 'future'
                       ? 'bg-slate-900 text-white shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Future Lessons ({pupilLessonsBreakdown.futureLessons.length})
+                  Future Lessons ({futureLessons.length})
                 </button>
                 <button
                   type="button"
-                  onClick={() => setLessonHistoryTab('past')}
+                  onClick={() => setLessonFilterTab('past')}
                   className={`py-2 px-4 rounded-full text-xs sm:text-sm font-bold transition-all ${
-                    lessonHistoryTab === 'past'
+                    lessonFilterTab === 'past'
                       ? 'bg-slate-900 text-white shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Past Lessons ({pupilLessonsBreakdown.pastLessons.length})
+                  Past Lessons ({pastLessons.length})
                 </button>
               </div>
 
-              {lessonHistoryTab === 'future' && (
+              {lessonFilterTab === 'future' && (
                 <div className="space-y-2.5">
-                  {pupilLessonsBreakdown.futureLessons.length === 0 ? (
-                    <div className="p-8 rounded-2xl border border-slate-200 bg-slate-50/70 text-center text-sm text-slate-500">
+                  {futureLessons.length === 0 ? (
+                    <p className="text-sm text-slate-500 text-center py-8">
                       No future lessons booked for {selectedPupil.name}.
-                    </div>
+                    </p>
                   ) : (
-                    pupilLessonsBreakdown.futureLessons.map((l) => (
+                    futureLessons.map((l) => (
                       <div
                         key={l.id}
                         className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
@@ -3269,8 +3592,8 @@ function InstructorPupilsDirectoryView({
                             <p className="text-xs text-slate-500 mt-0.5">Focus: {l.focusTopic}</p>
                           )}
                         </div>
-                        <span className="text-xs font-extrabold uppercase text-sky-700 self-start sm:self-center">
-                          Booked ({((Number(l.durationMinutes) || 60) / 60).toFixed(1)} hrs)
+                        <span className="text-xs font-bold text-sky-700 self-start sm:self-center">
+                          Booked
                         </span>
                       </div>
                     ))
@@ -3278,17 +3601,16 @@ function InstructorPupilsDirectoryView({
                 </div>
               )}
 
-              {lessonHistoryTab === 'past' && (
+              {lessonFilterTab === 'past' && (
                 <div className="space-y-2.5">
-                  {pupilLessonsBreakdown.pastLessons.length === 0 ? (
-                    <div className="p-8 rounded-2xl border border-slate-200 bg-slate-50/70 text-center text-sm text-slate-500">
-                      No previous lessons recorded for {selectedPupil.name}.
-                    </div>
+                  {pastLessons.length === 0 ? (
+                    <p className="text-sm text-slate-500 text-center py-8">
+                      No past lessons recorded for {selectedPupil.name}.
+                    </p>
                   ) : (
-                    pupilLessonsBreakdown.pastLessons.map((l) => {
+                    pastLessons.map((l) => {
+                      const isDelivered = Boolean(l.delivered || l.status === 'completed');
                       const isCancelled = l.status === 'cancelled' || l.status === 'declined';
-                      const isDelivered = l.delivered || l.status === 'completed';
-
                       return (
                         <div
                           key={l.id}
@@ -3303,20 +3625,24 @@ function InstructorPupilsDirectoryView({
                               <strong>Drop-off:</strong>{' '}
                               {l.dropoffLocation || l.dropoffArea || l.pickupArea}
                             </p>
+                            {l.instructorNote && (
+                              <p className="text-xs text-slate-500 mt-1">
+                                Note: {l.instructorNote}
+                              </p>
+                            )}
                           </div>
-
-                          <div className="self-start sm:self-center">
-                            {isCancelled ? (
-                              <span className="text-xs sm:text-sm font-extrabold text-red-600">
-                                Cancelled
-                              </span>
-                            ) : isDelivered ? (
+                          <div>
+                            {isDelivered ? (
                               <span className="text-xs sm:text-sm font-extrabold text-emerald-600">
                                 Delivered
                               </span>
+                            ) : isCancelled ? (
+                              <span className="text-xs sm:text-sm font-extrabold text-red-600">
+                                Cancelled
+                              </span>
                             ) : (
                               <span className="text-xs font-bold text-amber-700">
-                                Awaiting Delivery Confirmation
+                                Awaiting Confirmation
                               </span>
                             )}
                           </div>
@@ -3328,113 +3654,6 @@ function InstructorPupilsDirectoryView({
               )}
             </div>
           )}
-
-          {/* DVLA Driving Licence Details & Checks */}
-          <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h4 className="text-sm font-bold text-slate-900">
-                    UK Driving Licence &amp; DVLA Pre-Lesson Checks
-                  </h4>
-                  <span
-                    className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
-                      licenceVerified
-                        ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
-                        : 'bg-amber-100 text-amber-800 border-amber-200'
-                    }`}
-                  >
-                    {licenceVerified
-                      ? '✓ Physically Verified'
-                      : 'Awaiting Physical Sighting at 1st Lesson'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Submitted by the pupil in their Settings. Verify against their physical photocard
-                  at the start of the first lesson.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateAccount(selectedPupil.id, {
-                    licenceNumber: licenceNumber.trim().toUpperCase(),
-                    licenceExpiryDate,
-                    dvlaCheckCode: dvlaCheckCode.trim(),
-                    glassesRequired,
-                    licenceVerified,
-                  })
-                }
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold self-start sm:self-auto"
-              >
-                Save &amp; Verify Licence
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Driving Licence Number (16 chars)
-                </label>
-                <input
-                  type="text"
-                  maxLength={18}
-                  value={licenceNumber}
-                  onChange={(e) => setLicenceNumber(e.target.value.toUpperCase())}
-                  placeholder="e.g. TAYLO951024A99IJ"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono uppercase"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Photocard Expiry Date
-                </label>
-                <CalendarDateInput
-                  value={licenceExpiryDate}
-                  placeholder="Select expiry date..."
-                  allowClear
-                  onChange={(val) => setLicenceExpiryDate(val)}
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  DVLA Check Code (Optional)
-                </label>
-                <input
-                  type="text"
-                  maxLength={12}
-                  value={dvlaCheckCode}
-                  onChange={(e) => setDvlaCheckCode(e.target.value)}
-                  placeholder="e.g. aB3dE5gH"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-6 pt-1">
-              <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={glassesRequired}
-                  onChange={(e) => setGlassesRequired(e.target.checked)}
-                  className="w-4 h-4 rounded border-slate-300 text-emerald-600"
-                />
-                Glasses / Corrective Lenses Required (20m Eyesight Check)
-              </label>
-
-              <label className="flex items-center gap-2 text-xs font-bold text-emerald-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={licenceVerified}
-                  onChange={(e) => setLicenceVerified(e.target.checked)}
-                  className="w-4 h-4 rounded border-slate-300 text-emerald-600"
-                />
-                Physical Provisional / Full Licence Sighted &amp; Verified
-              </label>
-            </div>
-          </div>
 
           {activeSubView === 'addresses' && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -3479,6 +3698,118 @@ function InstructorPupilsDirectoryView({
                   </p>
                 )}
               </div>
+            </div>
+          )}
+
+          {activeSubView === 'licence' && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-base font-bold text-slate-900">
+                    UK Driving Licence &amp; First-Lesson Physical Check
+                  </h4>
+                  <p className="text-xs text-slate-500">
+                    Pupils submit their licence details and DVLA check code before lesson 1; verify
+                    their physical photocard at the start of the first lesson.
+                  </p>
+                </div>
+                <span
+                  className={`text-xs font-bold px-3 py-1 rounded-full border ${
+                    licenceDraft.licenceVerified
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  {licenceDraft.licenceVerified
+                    ? '✓ Physically Verified'
+                    : 'Awaiting Physical Sighting at 1st Lesson'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    16-Character Driver Number
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={18}
+                    value={licenceDraft.licenceNumber}
+                    onChange={(e) =>
+                      setLicenceDraft({
+                        ...licenceDraft,
+                        licenceNumber: e.target.value.toUpperCase(),
+                      })
+                    }
+                    placeholder="e.g. TAYLO951024A99IJ"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono uppercase"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Photocard Expiry Date
+                  </label>
+                  <CalendarDateInput
+                    value={licenceDraft.licenceExpiryDate}
+                    placeholder="Select expiry date..."
+                    allowClear
+                    onChange={(val) =>
+                      setLicenceDraft({ ...licenceDraft, licenceExpiryDate: val })
+                    }
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    DVLA Check Code
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={12}
+                    value={licenceDraft.dvlaCheckCode}
+                    onChange={(e) =>
+                      setLicenceDraft({ ...licenceDraft, dvlaCheckCode: e.target.value })
+                    }
+                    placeholder="8-char DVLA code"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-6 pt-1">
+                <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={licenceDraft.glassesRequired}
+                    onChange={(e) =>
+                      setLicenceDraft({ ...licenceDraft, glassesRequired: e.target.checked })
+                    }
+                    className="w-4 h-4 rounded border-slate-300 text-emerald-600"
+                  />
+                  Glasses / Corrective Lenses Required (20m Eyesight Check)
+                </label>
+
+                <label className="flex items-center gap-2 text-xs font-bold text-emerald-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={licenceDraft.licenceVerified}
+                    onChange={(e) =>
+                      setLicenceDraft({ ...licenceDraft, licenceVerified: e.target.checked })
+                    }
+                    className="w-4 h-4 rounded border-slate-300 text-emerald-600"
+                  />
+                  Physical Photocard Sighted &amp; Verified at First Lesson
+                </label>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onUpdateAccount(selectedPupil.id, licenceDraft)}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+              >
+                Save Driving Licence &amp; Verification Status
+              </button>
             </div>
           )}
 
@@ -4593,6 +4924,92 @@ function AccountAndCalendarSettingsView({
               className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
             >
               Save Working Hours &amp; Reminder Settings
+            </button>
+          </div>
+
+          {/* 3B. Price Per Lesson & Block Booking Rates */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900">Price Per Lesson (£)</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Set your hourly lesson rates and 10-lesson block booking price. Pupils will see
+                their completed and upcoming lesson costs calculated automatically using these
+                rates.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  1 Hour Lesson (£)
+                </label>
+                <input
+                  type="number"
+                  step="0.50"
+                  min="0"
+                  value={localSettings.price1hr ?? 38}
+                  onChange={(e) =>
+                    setLocalSettings({ ...localSettings, price1hr: Number(e.target.value) })
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  1.5 Hours Lesson (£)
+                </label>
+                <input
+                  type="number"
+                  step="0.50"
+                  min="0"
+                  value={localSettings.price1_5hr ?? 55}
+                  onChange={(e) =>
+                    setLocalSettings({ ...localSettings, price1_5hr: Number(e.target.value) })
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  2 Hours Lesson (£)
+                </label>
+                <input
+                  type="number"
+                  step="0.50"
+                  min="0"
+                  value={localSettings.price2hr ?? 72}
+                  onChange={(e) =>
+                    setLocalSettings({ ...localSettings, price2hr: Number(e.target.value) })
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-emerald-800 mb-1">
+                  10-Lesson Block Booking (£)
+                </label>
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  value={localSettings.priceBlock10 ?? 350}
+                  onChange={(e) =>
+                    setLocalSettings({ ...localSettings, priceBlock10: Number(e.target.value) })
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-emerald-300 bg-emerald-50/40 text-slate-900 text-sm font-bold"
+                />
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onSaveSettings(localSettings)}
+              className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+            >
+              Save Lesson Prices
             </button>
           </div>
 
