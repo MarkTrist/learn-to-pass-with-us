@@ -5629,11 +5629,13 @@ function AccountAndCalendarSettingsView({
   // Sorted Unavailability List (Closest date to furthest date)
   const sortedUnavailability = useMemo(
     () =>
-      [...unavailability].sort((a, b) => {
-        const dateCmp = normalizeDateStr(a.date).localeCompare(normalizeDateStr(b.date));
-        if (dateCmp !== 0) return dateCmp;
-        return String(a.startTime || '00:00').localeCompare(String(b.startTime || '00:00'));
-      }),
+      (Array.isArray(unavailability) ? unavailability : [])
+        .filter(Boolean)
+        .sort((a, b) => {
+          const dateCmp = normalizeDateStr(a.date).localeCompare(normalizeDateStr(b.date));
+          if (dateCmp !== 0) return dateCmp;
+          return String(a.startTime || '00:00').localeCompare(String(b.startTime || '00:00'));
+        }),
     [unavailability]
   );
 
@@ -6765,8 +6767,8 @@ function AccountAndCalendarSettingsView({
               Instructor Accounts Management
             </h2>
             <div className="space-y-2">
-              {accounts
-                .filter((a) => a.role === 'instructor')
+              {(Array.isArray(accounts) ? accounts : [])
+                .filter((a) => a && a.role === 'instructor')
                 .map((inst) => (
                   <div
                     key={inst.id}
