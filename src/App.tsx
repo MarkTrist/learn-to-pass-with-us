@@ -2886,11 +2886,33 @@ function GoogleStyleDiaryView({
 function PupilDiaryAndCostsView({ currentUser, lessons, settings }) {
   const [diarySubTab, setDiarySubTab] = useState('booked'); // 'booked' | 'previous' | 'cancelled'
 
+  const effectiveRates = useMemo(() => {
+    const custom = currentUser.customRates || {};
+    return {
+      price1hr:
+        custom.price1hr !== undefined && custom.price1hr !== ''
+          ? Number(custom.price1hr)
+          : Number(settings.price1hr) || 38,
+      price1_5hr:
+        custom.price1_5hr !== undefined && custom.price1_5hr !== ''
+          ? Number(custom.price1_5hr)
+          : Number(settings.price1_5hr) || 55,
+      price2hr:
+        custom.price2hr !== undefined && custom.price2hr !== ''
+          ? Number(custom.price2hr)
+          : Number(settings.price2hr) || 72,
+      priceBlock10:
+        custom.priceBlock10 !== undefined && custom.priceBlock10 !== ''
+          ? Number(custom.priceBlock10)
+          : Number(settings.priceBlock10) || 350,
+    };
+  }, [currentUser.customRates, settings]);
+
   const getLessonPrice = (durationMins) => {
     const mins = Number(durationMins) || 60;
-    if (mins === 90) return Number(settings.price1_5hr) || 55;
-    if (mins === 120) return Number(settings.price2hr) || 72;
-    return Number(settings.price1hr) || 38;
+    if (mins === 90) return effectiveRates.price1_5hr;
+    if (mins === 120) return effectiveRates.price2hr;
+    return effectiveRates.price1hr;
   };
 
   const { bookedLessons, previousLessons, cancelledLessons, completedCost, bookedCost } =
@@ -2928,7 +2950,7 @@ function PupilDiaryAndCostsView({ currentUser, lessons, settings }) {
         completedCost: spent,
         bookedCost: upcoming,
       };
-    }, [lessons, currentUser.id, settings]);
+    }, [lessons, currentUser.id, effectiveRates]);
 
   const hoursCompleted = Number(currentUser.hoursDelivered) || 0;
   const hoursBooked = Number(currentUser.hoursBooked) || 0;
@@ -2964,19 +2986,19 @@ function PupilDiaryAndCostsView({ currentUser, lessons, settings }) {
 
         {/* Instructor Lesson Rates Reference Bar */}
         <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-          <span className="font-bold text-slate-700">Current Lesson Rates:</span>
+          <span className="font-bold text-slate-700">Your Lesson Rates:</span>
           <div className="flex flex-wrap gap-2">
             <span className="px-2.5 py-1 rounded-lg bg-slate-100 font-semibold">
-              1 hr: £{Number(settings.price1hr || 38).toFixed(2)}
+              1 hr: £{effectiveRates.price1hr.toFixed(2)}
             </span>
             <span className="px-2.5 py-1 rounded-lg bg-slate-100 font-semibold">
-              1.5 hrs: £{Number(settings.price1_5hr || 55).toFixed(2)}
+              1.5 hrs: £{effectiveRates.price1_5hr.toFixed(2)}
             </span>
             <span className="px-2.5 py-1 rounded-lg bg-slate-100 font-semibold">
-              2 hrs: £{Number(settings.price2hr || 72).toFixed(2)}
+              2 hrs: £{effectiveRates.price2hr.toFixed(2)}
             </span>
             <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
-              10-Lesson Block: £{Number(settings.priceBlock10 || 350).toFixed(2)}
+              10-Lesson Block: £{effectiveRates.priceBlock10.toFixed(2)}
             </span>
           </div>
         </div>
@@ -3045,17 +3067,18 @@ function PupilDiaryAndCostsView({ currentUser, lessons, settings }) {
                   className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
                 >
                   <div>
-                    <p className="text-sm font-bold text-slate-900">
-                      {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                    </p>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
-                      <strong>Drop-off:</strong>{' '}
-                      {l.dropoffLocation || l.dropoffArea || l.pickupArea}
-                    </p>
-                    {l.focusTopic && (
-                      <p className="text-xs text-slate-500 mt-0.5">Focus: {l.focusTopic}</p>
-                    )}
+        {activeTab === 'pupils' && isInstructor && (
+          <InstructorPupilsDirectoryView
+            accounts={accounts}
+            lessons={lessons}
+            settings={schoolSettings}
+            onUpdateTopicStatus={handleUpdateTopicStatus}
+            onUpdateInstructorNotes={handleUpdateInstructorNotes}
+            onUpdatePupilTestDates={handleUpdatePupilTestDates}
+            onUpdateAccount={handleUpdateAccount}
+            onMessagePupil={handleOpenPupilMessages}
+          />
+        )}
                   </div>
                   <div className="text-left sm:text-right">
                     <span className="text-xs font-extrabold text-sky-700 block">
@@ -3156,6 +3179,7 @@ function PupilDiaryAndCostsView({ currentUser, lessons, settings }) {
 function InstructorPupilsDirectoryView({
   accounts,
   lessons,
+  settings,
   onUpdateTopicStatus,
   onUpdateInstructorNotes,
   onUpdatePupilTestDates,
@@ -3187,6 +3211,13 @@ function InstructorPupilsDirectoryView({
     licenceVerified: false,
   });
 
+  const [customRatesDraft, setCustomRatesDraft] = useState({
+    price1hr: '',
+    price1_5hr: '',
+    price2hr: '',
+    priceBlock10: '',
+  });
+
   useEffect(() => {
     if (selectedPupil) {
       setHoursDraft({
@@ -3200,6 +3231,13 @@ function InstructorPupilsDirectoryView({
         dvlaCheckCode: selectedPupil.dvlaCheckCode || '',
         glassesRequired: Boolean(selectedPupil.glassesRequired),
         licenceVerified: Boolean(selectedPupil.licenceVerified),
+      });
+      const cr = selectedPupil.customRates || {};
+      setCustomRatesDraft({
+        price1hr: cr.price1hr !== undefined ? String(cr.price1hr) : '',
+        price1_5hr: cr.price1_5hr !== undefined ? String(cr.price1_5hr) : '',
+        price2hr: cr.price2hr !== undefined ? String(cr.price2hr) : '',
+        priceBlock10: cr.priceBlock10 !== undefined ? String(cr.priceBlock10) : '',
       });
       setEditingHours(false);
     }
@@ -3414,6 +3452,18 @@ function InstructorPupilsDirectoryView({
                 }`}
               >
                 Driving Licence
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveSubView('rates')}
+                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors ${
+                  activeSubView === 'rates'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                Lesson Rates
               </button>
 
               <button
@@ -3809,6 +3859,136 @@ function InstructorPupilsDirectoryView({
                 className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
               >
                 Save Driving Licence &amp; Verification Status
+              </button>
+            </div>
+          )}
+
+          {activeSubView === 'rates' && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-base font-bold text-slate-900">
+                    Custom Lesson Rates for {selectedPupil.name} (£)
+                  </h4>
+                  <p className="text-xs text-slate-500">
+                    Leave any field blank to use your default school rates set in Settings (1hr: £
+                    {Number(settings?.price1hr || 38).toFixed(2)}, 1.5hr: £
+                    {Number(settings?.price1_5hr || 55).toFixed(2)}, 2hr: £
+                    {Number(settings?.price2hr || 72).toFixed(2)}, 10-Block: £
+                    {Number(settings?.priceBlock10 || 350).toFixed(2)}).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const cleared = {
+                      price1hr: '',
+                      price1_5hr: '',
+                      price2hr: '',
+                      priceBlock10: '',
+                    };
+                    setCustomRatesDraft(cleared);
+                    await onUpdateAccount(selectedPupil.id, { customRates: cleared });
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+                >
+                  Reset to School Defaults
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    1 Hour Rate (£)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.50"
+                    min="0"
+                    value={customRatesDraft.price1hr}
+                    onChange={(e) =>
+                      setCustomRatesDraft({ ...customRatesDraft, price1hr: e.target.value })
+                    }
+                    placeholder={`Default: £${Number(settings?.price1hr || 38).toFixed(2)}`}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    1.5 Hours Rate (£)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.50"
+                    min="0"
+                    value={customRatesDraft.price1_5hr}
+                    onChange={(e) =>
+                      setCustomRatesDraft({ ...customRatesDraft, price1_5hr: e.target.value })
+                    }
+                    placeholder={`Default: £${Number(settings?.price1_5hr || 55).toFixed(2)}`}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    2 Hours Rate (£)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.50"
+                    min="0"
+                    value={customRatesDraft.price2hr}
+                    onChange={(e) =>
+                      setCustomRatesDraft({ ...customRatesDraft, price2hr: e.target.value })
+                    }
+                    placeholder={`Default: £${Number(settings?.price2hr || 72).toFixed(2)}`}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-emerald-800 mb-1">
+                    10-Lesson Block (£)
+                  </label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    value={customRatesDraft.priceBlock10}
+                    onChange={(e) =>
+                      setCustomRatesDraft({ ...customRatesDraft, priceBlock10: e.target.value })
+                    }
+                    placeholder={`Default: £${Number(settings?.priceBlock10 || 350).toFixed(2)}`}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-emerald-300 bg-emerald-50/40 text-slate-900 text-sm font-bold"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateAccount(selectedPupil.id, {
+                    customRates: {
+                      price1hr:
+                        customRatesDraft.price1hr !== '' ? Number(customRatesDraft.price1hr) : '',
+                      price1_5hr:
+                        customRatesDraft.price1_5hr !== ''
+                          ? Number(customRatesDraft.price1_5hr)
+                          : '',
+                      price2hr:
+                        customRatesDraft.price2hr !== '' ? Number(customRatesDraft.price2hr) : '',
+                      priceBlock10:
+                        customRatesDraft.priceBlock10 !== ''
+                          ? Number(customRatesDraft.priceBlock10)
+                          : '',
+                    },
+                  })
+                }
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+              >
+                Save Pupil Lesson Rates
               </button>
             </div>
           )}
