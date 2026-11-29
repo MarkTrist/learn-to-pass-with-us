@@ -295,6 +295,7 @@ const DEFAULT_SCHOOL_SETTINGS = {
   emailjsServiceId: '',
   emailjsTemplateId: '',
   emailjsPublicKey: '',
+  emailjsServices: [],
   termsAndConditions: DEFAULT_TERMS_TEXT,
 };
 
@@ -972,38 +973,66 @@ export default function App() {
   }, [messages, currentUser]);
 
   // ============================================================================
-  // EMAILJS HELPER
+  // EMAILJS HELPER (SUPPORTS MULTIPLE SERVICES WITH AUTOMATIC FAILOVER)
   // ============================================================================
-  const sendEmailNotification = async ({ toEmail, toName, subject, messageText, linkUrl }) => {
+  const getConfiguredEmailServices = () => {
+    const list = Array.isArray(schoolSettings.emailjsServices)
+      ? schoolSettings.emailjsServices.filter(
+          (s) => s && s.serviceId && s.templateId && s.publicKey
+        )
+      : [];
     if (
-      !toEmail ||
-      !schoolSettings.emailjsServiceId ||
-      !schoolSettings.emailjsTemplateId ||
-      !schoolSettings.emailjsPublicKey
+      schoolSettings.emailjsServiceId &&
+      schoolSettings.emailjsTemplateId &&
+      schoolSettings.emailjsPublicKey &&
+      !list.some((s) => s.serviceId === schoolSettings.emailjsServiceId)
     ) {
-      return;
-    }
-    try {
-      await fetch('https://api.emailjs.com/api/v1.0/email/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          service_id: schoolSettings.emailjsServiceId,
-          template_id: schoolSettings.emailjsTemplateId,
-          user_id: schoolSettings.emailjsPublicKey,
-          template_params: {
-            to_email: toEmail,
-            to_name: toName || 'Student',
-            subject: subject || 'New Message — Learn To Pass With Us',
-            message: `${messageText}\n\nOpen your inbox directly: ${
-              linkUrl || `${window.location.origin}?tab=messages`
-            }`,
-            action_url: linkUrl || `${window.location.origin}?tab=messages`,
-          },
-        }),
+      list.unshift({
+        id: 'primary_legacy',
+        label: 'Primary EmailJS Service',
+        serviceId: schoolSettings.emailjsServiceId,
+        templateId: schoolSettings.emailjsTemplateId,
+        publicKey: schoolSettings.emailjsPublicKey,
       });
-    } catch (err) {
-      console.warn('EmailJS notification failed:', err);
+    }
+    return list;
+  };
+
+  const sendEmailNotification = async ({ toEmail, toName, subject, messageText, linkUrl }) => {
+    const services = getConfiguredEmailServices();
+    if (!toEmail || services.length === 0) return;
+
+    // Rotate starting service so usage spreads evenly across configured EmailJS accounts
+    const startIdx = Math.floor(Date.now() / 1000) % services.length;
+    const ordered = [
+      ...services.slice(startIdx),
+      ...services.slice(0, startIdx),
+    ];
+
+    for (const svc of ordered) {
+      try {
+        const res = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            service_id: svc.serviceId,
+            template_id: svc.templateId,
+            user_id: svc.publicKey,
+            template_params: {
+              to_email: toEmail,
+              to_name: toName || 'Student',
+              subject: subject || 'New Message — Learn To Pass With Us',
+              message: `${messageText}\n\nOpen your inbox directly: ${
+                linkUrl || `${window.location.origin}?tab=messages`
+              }`,
+              action_url: linkUrl || `${window.location.origin}?tab=messages`,
+            },
+          }),
+        });
+        if (res.ok) return;
+      } catch (err) {
+        console.warn(`EmailJS service (${svc.label || svc.serviceId}) failed, trying next:`, err);
+      }
     }
   };
 
@@ -1121,10 +1150,7 @@ export default function App() {
       setAuthError('No account found with that email address.');
       return;
     }
-    const hasEmailJs =
-      Boolean(schoolSettings.emailjsServiceId) &&
-      Boolean(schoolSettings.emailjsTemplateId) &&
-      Boolean(schoolSettings.emailjsPublicKey);
+    const hasEmailJs = getConfiguredEmailServices().length > 0;
 
     if (hasEmailJs) {
       const code = String(Math.floor(100000 + Math.random() * 900000));
@@ -5171,6 +5197,30 @@ function AccountAndCalendarSettingsView({
   const [rotaUrl, setRotaUrl] = useState(settings.rotaUrl || '');
   const [showAppsScriptHelper, setShowAppsScriptHelper] = useState(false);
 
+  // Multiple EmailJS Services Draft State
+  const [emailServicesDraft, setEmailServicesDraft] = useState(() => {
+    const existing = Array.isArray(settings.emailjsServices) ? [...settings.emailjsServices] : [];
+    if (
+      settings.emailjsServiceId &&
+      settings.emailjsTemplateId &&
+      settings.emailjsPublicKey &&
+      !existing.some((s) => s.serviceId === settings.emailjsServiceId)
+    ) {
+      existing.unshift({
+        id: 'primary_legacy',
+        label: 'Primary EmailJS Service',
+        serviceId: settings.emailjsServiceId,
+        templateId: settings.emailjsTemplateId,
+        publicKey: settings.emailjsPublicKey,
+      });
+    }
+    return existing;
+  });
+  const [newEmailLabel, setNewEmailLabel] = useState('');
+  const [newEmailServiceId, setNewEmailServiceId] = useState('');
+  const [newEmailTemplateId, setNewEmailTemplateId] = useState('');
+  const [newEmailPublicKey, setNewEmailPublicKey] = useState('');
+
   // Manual Diary Unavailability State
   const [unavDate, setUnavDate] = useState(getTodayDateStr());
   const [unavAllDay, setUnavAllDay] = useState(false);
@@ -5185,6 +5235,22 @@ function AccountAndCalendarSettingsView({
     setLocalSettings(settings);
     setTermsDraft(settings.termsAndConditions || DEFAULT_TERMS_TEXT);
     setRotaUrl(settings.rotaUrl || '');
+    const existing = Array.isArray(settings.emailjsServices) ? [...settings.emailjsServices] : [];
+    if (
+      settings.emailjsServiceId &&
+      settings.emailjsTemplateId &&
+      settings.emailjsPublicKey &&
+      !existing.some((s) => s.serviceId === settings.emailjsServiceId)
+    ) {
+      existing.unshift({
+        id: 'primary_legacy',
+        label: 'Primary EmailJS Service',
+        serviceId: settings.emailjsServiceId,
+        templateId: settings.emailjsTemplateId,
+        publicKey: settings.emailjsPublicKey,
+      });
+    }
+    setEmailServicesDraft(existing);
   }, [settings]);
 
   const handleAddAlternativeLocation = async (e) => {
@@ -5833,7 +5899,7 @@ function AccountAndCalendarSettingsView({
             </div>
 
             {showAppsScriptHelper && (
-              <div className="rounded-2xl border border-blue-200 bg-blue-50/60 p-4 space-y-3 text-xs text-slate-700">
+              <div className="rounded-2xl border border-blue-200 bg-white p-4 space-y-3 text-xs text-slate-900">
                 <div className="font-extrabold text-blue-950">
                   Automatic Hourly Sync from Your Private Connecteam Google Calendar:
                 </div>
@@ -5848,7 +5914,7 @@ function AccountAndCalendarSettingsView({
                     Click the <strong>Triggers (alarm clock icon)</strong> on the left → <strong>+ Add Trigger</strong> → choose <code>syncConnecteamToFirebase</code> → <strong>Time-driven → Hour timer → Every hour</strong>.
                   </li>
                 </ol>
-                <pre className="p-3 rounded-xl bg-slate-900 text-emerald-300 text-[11px] overflow-x-auto">
+                <pre className="p-3.5 rounded-xl bg-white border border-slate-300 text-slate-900 text-[11px] overflow-x-auto">
                   {appsScriptSnippet}
                 </pre>
               </div>
@@ -5967,7 +6033,7 @@ function AccountAndCalendarSettingsView({
               rows={9}
               value={termsDraft}
               onChange={(e) => setTermsDraft(e.target.value)}
-              className="w-full p-4 rounded-2xl border border-slate-300 text-xs leading-relaxed font-mono outline-none focus:border-blue-500"
+              className="w-full p-4 rounded-2xl border border-slate-300 bg-white text-slate-900 text-xs leading-relaxed outline-none focus:border-blue-500"
             />
 
             <button
@@ -5976,6 +6042,125 @@ function AccountAndCalendarSettingsView({
               className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
             >
               Save Terms & Conditions
+            </button>
+          </div>
+
+          {/* 5. Multiple EmailJS Notifications Configuration */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+            <div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                EmailJS Message & Password Reset Services (Multiple Supported)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Add one or more EmailJS services. The portal automatically rotates and fails over between all active services.
+              </p>
+            </div>
+
+            {emailServicesDraft.length > 0 && (
+              <div className="space-y-2">
+                {emailServicesDraft.map((svc, idx) => (
+                  <div
+                    key={svc.id || idx}
+                    className="p-3.5 rounded-xl border border-slate-200 bg-white text-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
+                    <div>
+                      <div className="font-extrabold text-slate-900">
+                        {svc.label || `EmailJS Service #${idx + 1}`}
+                      </div>
+                      <div className="text-slate-600 font-mono mt-0.5">
+                        Service: {svc.serviceId} • Template: {svc.templateId} • Key: {svc.publicKey}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const updated = emailServicesDraft.filter((_, i) => i !== idx);
+                        setEmailServicesDraft(updated);
+                        const first = updated[0] || {};
+                        await onUpdateSettings({
+                          emailjsServices: updated,
+                          emailjsServiceId: first.serviceId || '',
+                          emailjsTemplateId: first.templateId || '',
+                          emailjsPublicKey: first.publicKey || '',
+                        });
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 font-bold self-start sm:self-center"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <input
+                type="text"
+                value={newEmailLabel}
+                onChange={(e) => setNewEmailLabel(e.target.value)}
+                placeholder="Label (e.g. Gmail Backup 2)"
+                className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+              />
+              <input
+                type="text"
+                value={newEmailServiceId}
+                onChange={(e) => setNewEmailServiceId(e.target.value)}
+                placeholder="EmailJS Service ID"
+                className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+              />
+              <input
+                type="text"
+                value={newEmailTemplateId}
+                onChange={(e) => setNewEmailTemplateId(e.target.value)}
+                placeholder="EmailJS Template ID"
+                className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+              />
+              <input
+                type="text"
+                value={newEmailPublicKey}
+                onChange={(e) => setNewEmailPublicKey(e.target.value)}
+                placeholder="EmailJS Public Key"
+                className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={async () => {
+                if (
+                  !newEmailServiceId.trim() ||
+                  !newEmailTemplateId.trim() ||
+                  !newEmailPublicKey.trim()
+                ) {
+                  showToast('Please fill in Service ID, Template ID, and Public Key.', 'error');
+                  return;
+                }
+                const nextList = [
+                  ...emailServicesDraft,
+                  {
+                    id: `ejs_${Date.now()}`,
+                    label: newEmailLabel.trim() || `EmailJS Service #${emailServicesDraft.length + 1}`,
+                    serviceId: newEmailServiceId.trim(),
+                    templateId: newEmailTemplateId.trim(),
+                    publicKey: newEmailPublicKey.trim(),
+                  },
+                ];
+                setEmailServicesDraft(nextList);
+                setNewEmailLabel('');
+                setNewEmailServiceId('');
+                setNewEmailTemplateId('');
+                setNewEmailPublicKey('');
+                const first = nextList[0];
+                await onUpdateSettings({
+                  emailjsServices: nextList,
+                  emailjsServiceId: first.serviceId,
+                  emailjsTemplateId: first.templateId,
+                  emailjsPublicKey: first.publicKey,
+                });
+              }}
+              className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+            >
+              + Add & Save EmailJS Service
             </button>
           </div>
 
