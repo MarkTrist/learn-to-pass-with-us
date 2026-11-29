@@ -5565,6 +5565,10 @@ function AccountAndCalendarSettingsView({
 }) {
   const safeUser = currentUser || {};
   const safeSettings = { ...DEFAULT_SCHOOL_SETTINGS, ...(settings || {}) };
+  const lessonFeedUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/lessons.ics`
+      : '/api/lessons.ics';
 
   // Pupil Driving Licence & Saved Locations State
   const [licenceNumber, setLicenceNumber] = useState(safeUser.licenceNumber || '');
