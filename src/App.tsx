@@ -146,7 +146,7 @@ const saveLocal = (key, value) => {
 };
 
 // ============================================================================
-// 2. POSTCODE AREAS, TRAVEL TIME & DVSA SYLLABUS CONSTANTS
+// 3. DATE, TIME, ICS PARSER, ICS EXPORT & SLOT AVAILABILITY ENGINE
 // ============================================================================
 const POSTCODE_AREAS = [
   { code: 'PO19', label: 'PO19 — Chichester City Centre / North / West' },
@@ -369,6 +369,59 @@ const minutesToTime = (mins) => {
   const h = Math.floor(clamped / 60);
   const m = clamped % 60;
   return `${pad2(h)}:${pad2(m)}`;
+};
+
+const downloadLessonIcs = (lesson, action = 'PUBLISH') => {
+  const dateStr = normalizeDateStr(lesson?.date);
+  const timeStr = lesson?.startTime || lesson?.time || '09:00';
+  const durationMins = Number(lesson?.durationMinutes) || (Number(lesson?.duration) || 1) * 60;
+  if (!dateStr) return;
+
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const [hour, minute] = timeStr.split(':').map(Number);
+  const start = new Date(Date.UTC(year, month - 1, day, hour || 9, minute || 0));
+  const end = new Date(start.getTime() + durationMins * 60 * 1000);
+
+  const fmt = (d) => d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  const isCancelled =
+    action === 'CANCEL' || lesson?.status === 'cancelled' || lesson?.status === 'declined';
+
+  const summary = `Driving Lesson${
+    lesson?.pupilName ? ` - ${lesson.pupilName}` : ''
+  } (${(durationMins / 60).toFixed(1).replace(/\.0$/, '')}h)`;
+
+  const icsLines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Learn To Pass With Us//Lesson Invite//EN',
+    `METHOD:${isCancelled ? 'CANCEL' : 'PUBLISH'}`,
+    'BEGIN:VEVENT',
+    `UID:lesson-${lesson.id}@learntopasswithus.co.uk`,
+    `DTSTAMP:${fmt(new Date())}`,
+    `DTSTART:${fmt(start)}`,
+    `DTEND:${fmt(end)}`,
+    `SUMMARY:${summary}`,
+    lesson?.pickupAddress ? `LOCATION:${lesson.pickupAddress}` : '',
+    lesson?.instructorNote || lesson?.requestNote
+      ? `DESCRIPTION:${lesson.instructorNote || lesson.requestNote}`
+      : '',
+    `STATUS:${isCancelled ? 'CANCELLED' : 'CONFIRMED'}`,
+    `SEQUENCE:${Date.now()}`,
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ]
+    .filter(Boolean)
+    .join('\r\n');
+
+  const blob = new Blob([icsLines], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `driving-lesson-${dateStr}.ics`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 };
 
 const parseIcsTextToEvents = (icsText) => {
@@ -3751,7 +3804,14 @@ function PupilDashboardView({
                     Pick-up: {lesson.pickupAddress} • Drop-off: {lesson.dropoffAddress}
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => downloadLessonIcs(lesson, 'PUBLISH')}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                  >
+                    📅 Add / Update Calendar
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -4073,7 +4133,14 @@ function PupilLessonDiaryAndCostsView({
                       Pick-up: {lesson.pickupAddress} • Drop-off: {lesson.dropoffAddress}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => downloadLessonIcs(lesson, 'PUBLISH')}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                    >
+                      📅 Add / Update Calendar
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -4140,7 +4207,7 @@ function PupilLessonDiaryAndCostsView({
               cancelledLessons.map((lesson) => (
                 <div
                   key={lesson.id}
-                  className="p-4 rounded-xl border border-red-200 bg-red-50/30 flex items-center justify-between"
+                  className="p-4 rounded-xl border border-red-200 bg-red-50/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div>
                     <div className="text-sm font-extrabold text-slate-900">
@@ -4150,7 +4217,16 @@ function PupilLessonDiaryAndCostsView({
                       Pick-up: {lesson.pickupAddress}
                     </div>
                   </div>
-                  <span className="text-xs font-extrabold text-red-600">Cancelled</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => downloadLessonIcs(lesson, 'CANCEL')}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                    >
+                      📅 Remove from Calendar
+                    </button>
+                    <span className="text-xs font-extrabold text-red-600">Cancelled</span>
+                  </div>
                 </div>
               ))
             )}
@@ -4296,17 +4372,26 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
                   Pick-up: {lesson.pickupAddress} • Drop-off: {lesson.dropoffAddress}
                 </div>
               </div>
-              <span
-                className={`px-3 py-1 rounded-full text-xs font-extrabold self-start sm:self-center ${
-                  lesson.delivered
-                    ? 'bg-emerald-100 text-emerald-800'
-                    : lesson.status === 'pending'
-                    ? 'bg-amber-100 text-amber-800'
-                    : 'bg-blue-100 text-blue-800'
-                }`}
-              >
-                {lesson.delivered ? 'COMPLETED' : lesson.status === 'pending' ? 'PENDING' : 'BOOKED'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+                <button
+                  type="button"
+                  onClick={() => downloadLessonIcs(lesson, 'PUBLISH')}
+                  className="px-3 py-1 rounded-xl border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                >
+                  📅 Add / Update Calendar
+                </button>
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-extrabold ${
+                    lesson.delivered
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : lesson.status === 'pending'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-blue-100 text-blue-800'
+                  }`}
+                >
+                  {lesson.delivered ? 'COMPLETED' : lesson.status === 'pending' ? 'PENDING' : 'BOOKED'}
+                </span>
+              </div>
             </div>
           ))
         )}
@@ -6138,6 +6223,37 @@ function AccountAndCalendarSettingsView({
             >
               Save Rates & Working Hours
             </button>
+          </div>
+
+          {/* 1b. Live Google Calendar Sync Feed for Booked Lessons */}
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-3">
+            <div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                Sync Lessons to Your Google Calendar
+              </h2>
+              <p className="text-xs text-slate-600">
+                Copy this live calendar feed link and add it to Google Calendar (
+                <strong>Other calendars + → From URL</strong>). Booked, rescheduled, and cancelled lessons update automatically.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <input
+                type="text"
+                readOnly
+                value={lessonFeedUrl}
+                className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(lessonFeedUrl);
+                  showToast('Calendar feed URL copied to clipboard!');
+                }}
+                className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold whitespace-nowrap"
+              >
+                Copy Link
+              </button>
+            </div>
           </div>
 
           {/* 2. Work Rota & External Calendar Sync (.ics + Google Apps Script Auto-Sync) */}
