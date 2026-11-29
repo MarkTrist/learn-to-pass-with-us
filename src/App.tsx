@@ -2644,7 +2644,6 @@ export default function App() {
             currentUser={currentUser}
             accounts={accounts}
             onUpdateAccount={persistAccountUpdate}
-            onSaveTestsAndAutoBook={handleSaveTestsAndAutoBook}
             showToast={showToast}
           />
         )}
@@ -3853,7 +3852,7 @@ function PupilLessonDiaryAndCostsView({
   onRescheduleLesson,
   onCancelLesson,
 }) {
-  const [subTab, setSubTab] = useState('booked'); // 'booked' | 'previous' | 'cancelled'
+  const [subTab, setSubTab] = useState('booked'); // 'booked' | 'agenda' | 'previous' | 'cancelled'
   const [cancelPromptLesson, setCancelPromptLesson] = useState(null);
   const [rescheduleLesson, setRescheduleLesson] = useState(null);
   const [rescheduleDate, setRescheduleDate] = useState(getTodayDateStr());
@@ -3871,6 +3870,18 @@ function PupilLessonDiaryAndCostsView({
         .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`)),
     [myLessons]
   );
+
+  const upcomingAgendaGroups = useMemo(() => {
+    const today = getTodayDateStr();
+    const upcoming = bookedLessons.filter((l) => normalizeDateStr(l.date) >= today);
+    const map = new Map();
+    upcoming.forEach((lesson) => {
+      const d = normalizeDateStr(lesson.date);
+      if (!map.has(d)) map.set(d, []);
+      map.get(d).push(lesson);
+    });
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [bookedLessons]);
 
   const previousLessons = useMemo(
     () =>
@@ -4073,7 +4084,7 @@ function PupilLessonDiaryAndCostsView({
 
       {/* Segmented Toggle Buttons */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-5">
-        <div className="grid grid-cols-3 bg-slate-100 p-1.5 rounded-2xl gap-1">
+        <div className="grid grid-cols-2 sm:grid-cols-4 bg-slate-100 p-1.5 rounded-2xl gap-1">
           <button
             type="button"
             onClick={() => setSubTab('booked')}
@@ -4085,6 +4096,18 @@ function PupilLessonDiaryAndCostsView({
           >
             <Calendar className="w-4 h-4" />
             <span>Lessons Booked ({bookedLessons.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('agenda')}
+            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 transition ${
+              subTab === 'agenda'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Layers className="w-4 h-4" />
+            <span>Upcoming Agenda ({upcomingAgendaGroups.reduce((n, [, list]) => n + list.length, 0)})</span>
           </button>
           <button
             type="button"
@@ -4111,6 +4134,76 @@ function PupilLessonDiaryAndCostsView({
             <span>Cancelled ({cancelledLessons.length})</span>
           </button>
         </div>
+
+        {subTab === 'agenda' && (
+          <div className="space-y-4">
+            {upcomingAgendaGroups.length === 0 ? (
+              <div className="text-center py-8 text-xs text-slate-400">
+                No upcoming lessons scheduled on your agenda.
+              </div>
+            ) : (
+              upcomingAgendaGroups.map(([dateStr, dayItems]) => (
+                <div key={dateStr} className="rounded-2xl border border-slate-200 overflow-hidden">
+                  <div className="bg-slate-100 px-4 py-2.5 flex items-center justify-between border-b border-slate-200">
+                    <span className="text-xs font-extrabold text-slate-900">
+                      {formatDisplayDate(dateStr)}
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-500">
+                      {dayItems.length} {dayItems.length === 1 ? 'Lesson' : 'Lessons'}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-slate-100 bg-white">
+                    {dayItems.map((lesson) => {
+                      const endMins =
+                        timeToMinutes(lesson.startTime) + (Number(lesson.durationMinutes) || 60);
+                      return (
+                        <div
+                          key={lesson.id}
+                          className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="flex items-start gap-3">
+                            <span className="px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-xs font-mono font-extrabold shrink-0">
+                              {lesson.startTime} – {minutesToTime(endMins)}
+                            </span>
+                            <div>
+                              <div className="text-sm font-extrabold text-slate-900">
+                                Driving Lesson ({lesson.durationMinutes} mins) — £
+                                {calculateLessonPrice(lesson, rates).toFixed(2)}
+                              </div>
+                              <div className="text-xs text-slate-500">
+                                Pick-up: {lesson.pickupAddress} • Drop-off: {lesson.dropoffAddress}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => downloadLessonIcs(lesson, 'PUBLISH')}
+                              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                            >
+                              📅 Add / Update Calendar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRescheduleLesson(lesson);
+                                setRescheduleDate(lesson.date);
+                                setRescheduleTime('');
+                              }}
+                              className="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-700 hover:bg-blue-50 text-xs font-bold"
+                            >
+                              Reschedule
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
 
         {subTab === 'booked' && (
           <div className="space-y-3">
@@ -4238,10 +4331,12 @@ function PupilLessonDiaryAndCostsView({
 }
 
 // ============================================================================
-// 11. INSTRUCTOR DIARY VIEW
+// 11. INSTRUCTOR DIARY VIEW (DAY VIEW & FULL AGENDA VIEW)
 // ============================================================================
 function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents }) {
+  const [viewMode, setViewMode] = useState('agenda'); // 'agenda' | 'day'
   const [selectedDate, setSelectedDate] = useState(getTodayDateStr());
+  const [agendaFilter, setAgendaFilter] = useState('all'); // 'all' | 'lessons' | 'rota'
 
   const activePupilIds = useMemo(
     () => new Set(accounts.filter((a) => a.role === 'pupil').map((a) => a.id)),
@@ -4277,125 +4372,357 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
     [rotaEvents, selectedDate]
   );
 
+  const agendaGroupedByDate = useMemo(() => {
+    const today = getTodayDateStr();
+    const combined = [];
+
+    if (agendaFilter === 'all' || agendaFilter === 'lessons') {
+      lessons
+        .filter(
+          (l) =>
+            normalizeDateStr(l.date) >= today &&
+            l.status !== 'cancelled' &&
+            l.status !== 'declined' &&
+            activePupilIds.has(l.pupilId)
+        )
+        .forEach((lesson) => {
+          const startMins = timeToMinutes(lesson.startTime);
+          const endMins = startMins + (Number(lesson.durationMinutes) || 60);
+          combined.push({
+            id: `les_${lesson.id}`,
+            kind: 'lesson',
+            date: normalizeDateStr(lesson.date),
+            sortMinutes: startMins,
+            timeLabel: `${lesson.startTime} – ${minutesToTime(endMins)}`,
+            title: `${lesson.pupilName} (${lesson.durationMinutes} mins)`,
+            subtitle: `Pick-up: ${lesson.pickupAddress} • Drop-off: ${lesson.dropoffAddress}`,
+            badge: lesson.delivered
+              ? 'COMPLETED'
+              : lesson.status === 'pending'
+              ? 'PENDING'
+              : 'DRIVING LESSON',
+            rawLesson: lesson,
+          });
+        });
+    }
+
+    if (agendaFilter === 'all' || agendaFilter === 'rota') {
+      rotaEvents
+        .filter(
+          (r) =>
+            normalizeDateStr(r.date) >= today &&
+            !/\brest\s*day\b/i.test(String(r.title || ''))
+        )
+        .forEach((r) => {
+          const startMins = r.allDay ? 0 : Number(r.startMinutes) || 0;
+          const endMins = r.allDay ? 23 * 60 + 59 : Number(r.endMinutes) || startMins + 60;
+          combined.push({
+            id: `rota_${r.id}`,
+            kind: 'rota',
+            date: normalizeDateStr(r.date),
+            sortMinutes: startMins,
+            timeLabel: r.allDay
+              ? 'All Day'
+              : `${minutesToTime(startMins)} – ${minutesToTime(endMins)}`,
+            title: r.title || 'Connecteam Work Shift',
+            subtitle: r.allDay
+              ? 'Full day blocked'
+              : `Diary buffer blocked: ${minutesToTime(Math.max(0, startMins - 60))} – ${minutesToTime(
+                  Math.min(24 * 60, endMins + 60)
+                )}`,
+            badge: 'CONNECTEAM WORK',
+          });
+        });
+    }
+
+    if (agendaFilter === 'all') {
+      unavailability
+        .filter((u) => normalizeDateStr(u.date) >= today)
+        .forEach((u) => {
+          const startMins = u.allDay ? 0 : timeToMinutes(u.startTime || '09:00');
+          combined.push({
+            id: `unav_${u.id}`,
+            kind: 'unavailable',
+            date: normalizeDateStr(u.date),
+            sortMinutes: startMins,
+            timeLabel: u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`,
+            title: u.reason || 'Personal Unavailability',
+            subtitle: 'Blocked in diary',
+            badge: 'TIME OFF',
+          });
+        });
+    }
+
+    combined.sort((a, b) => {
+      const dateCmp = a.date.localeCompare(b.date);
+      if (dateCmp !== 0) return dateCmp;
+      return a.sortMinutes - b.sortMinutes;
+    });
+
+    const groups = new Map();
+    combined.forEach((entry) => {
+      if (!groups.has(entry.date)) groups.set(entry.date, []);
+      groups.get(entry.date).push(entry);
+    });
+    return Array.from(groups.entries());
+  }, [lessons, rotaEvents, unavailability, activePupilIds, agendaFilter]);
+
   return (
     <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-extrabold text-slate-900">Instructor Diary</h2>
           <p className="text-xs text-slate-500">
-            Shows booked lessons, personal unavailability, and synced work rota shifts (+1hr buffer)
+            Combined schedule of Connecteam work shifts (+1hr buffer), driving lessons, and time off
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, -1))}
-            className="p-2.5 rounded-xl border border-slate-200 hover:bg-slate-100"
-          >
-            <ChevronLeft className="w-4 h-4" />
-          </button>
-          <div className="w-48">
-            <CalendarDateInput value={selectedDate} onChange={setSelectedDate} />
-          </div>
-          <button
-            type="button"
-            onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, 1))}
-            className="p-2.5 rounded-xl border border-slate-200 hover:bg-slate-100"
-          >
-            <ChevronRight className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
-
-      {dayRota.length > 0 && (
-        <div className="space-y-2">
-          <div className="text-xs font-bold uppercase tracking-wider text-purple-600">
-            Synced Work Rota Shifts (+1hr Pre/Post Buffer)
-          </div>
-          {dayRota.map((r) => (
-            <div
-              key={r.id}
-              className="p-3.5 rounded-xl bg-purple-50 border border-purple-200 text-xs font-bold text-purple-900"
-            >
-              {r.title} — {r.allDay ? 'All Day' : `${minutesToTime(r.startMinutes)} – ${minutesToTime(r.endMinutes)}`} (Blocked:{' '}
-              {r.allDay
-                ? 'All Day'
-                : `${minutesToTime(Math.max(0, r.startMinutes - 60))} – ${minutesToTime(
-                    Math.min(24 * 60, r.endMinutes + 60)
-                  )}`}
-              )
-            </div>
-          ))}
-        </div>
-      )}
-
-      {dayUnavailability.length > 0 && (
-        <div className="space-y-2">
-          <div className="text-xs font-bold uppercase tracking-wider text-amber-600">
-            Personal Unavailability
-          </div>
-          {dayUnavailability.map((u) => (
-            <div
-              key={u.id}
-              className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900"
-            >
-              {u.reason} — {u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`}
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="space-y-2.5">
-        <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
-          Scheduled Lessons ({dayLessons.length})
-        </div>
-        {dayLessons.length === 0 ? (
-          <div className="text-center py-10 text-sm text-slate-400 border border-dashed border-slate-200 rounded-2xl">
-            No lessons scheduled on {formatDisplayDate(selectedDate)}.
-          </div>
-        ) : (
-          dayLessons.map((lesson) => (
-            <div
-              key={lesson.id}
-              className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                lesson.delivered
-                  ? 'bg-emerald-50/60 border-emerald-200'
-                  : 'bg-blue-50/50 border-blue-200'
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex bg-slate-100 p-1 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setViewMode('agenda')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition ${
+                viewMode === 'agenda'
+                  ? 'bg-white text-blue-700 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <div>
-                <div className="text-sm font-extrabold text-slate-900">
-                  {lesson.startTime} ({lesson.durationMinutes} mins) — {lesson.pupilName}
-                </div>
-                <div className="text-xs text-slate-600">
-                  Pick-up: {lesson.pickupAddress} • Drop-off: {lesson.dropoffAddress}
-                </div>
+              Agenda View
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('day')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition ${
+                viewMode === 'day'
+                  ? 'bg-white text-blue-700 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Single Day View
+            </button>
+          </div>
+
+          {viewMode === 'day' && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, -1))}
+                className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <div className="w-44">
+                <CalendarDateInput value={selectedDate} onChange={setSelectedDate} />
               </div>
-              <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
-                <button
-                  type="button"
-                  onClick={() => downloadLessonIcs(lesson, 'PUBLISH')}
-                  className="px-3 py-1 rounded-xl border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+              <button
+                type="button"
+                onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, 1))}
+                className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {viewMode === 'agenda' ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
+            {[
+              { id: 'all', label: 'All Calendar Entries' },
+              { id: 'lessons', label: 'Driving Lessons Only' },
+              { id: 'rota', label: 'Connecteam Work Only' },
+            ].map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setAgendaFilter(f.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                  agendaFilter === f.id
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          {agendaGroupedByDate.length === 0 ? (
+            <div className="text-center py-10 text-sm text-slate-400 border border-dashed border-slate-200 rounded-2xl">
+              No upcoming Connecteam shifts, lessons, or time-off blocks found.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {agendaGroupedByDate.map(([dateStr, items]) => (
+                <div key={dateStr} className="rounded-2xl border border-slate-200 overflow-hidden">
+                  <div className="bg-slate-100 px-4 py-2.5 flex items-center justify-between border-b border-slate-200">
+                    <span className="text-xs font-extrabold text-slate-900">
+                      {formatDisplayDate(dateStr)}
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-500">
+                      {items.length} {items.length === 1 ? 'Entry' : 'Entries'}
+                    </span>
+                  </div>
+
+                  <div className="divide-y divide-slate-100 bg-white">
+                    {items.map((item) => (
+                      <div
+                        key={item.id}
+                        className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-3">
+                          <span
+                            className={`px-2.5 py-1 rounded-lg text-xs font-mono font-extrabold shrink-0 border ${
+                              item.kind === 'lesson'
+                                ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                : item.kind === 'rota'
+                                ? 'bg-purple-50 text-purple-800 border-purple-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {item.timeLabel}
+                          </span>
+                          <div>
+                            <div className="text-sm font-extrabold text-slate-900">
+                              {item.title}
+                            </div>
+                            <div className="text-xs text-slate-500">{item.subtitle}</div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+                          {item.rawLesson && (
+                            <button
+                              type="button"
+                              onClick={() => downloadLessonIcs(item.rawLesson, 'PUBLISH')}
+                              className="px-3 py-1 rounded-xl border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                            >
+                              📅 Add / Update Calendar
+                            </button>
+                          )}
+                          <span
+                            className={`px-3 py-1 rounded-full text-[11px] font-extrabold ${
+                              item.kind === 'lesson'
+                                ? 'bg-blue-100 text-blue-800'
+                                : item.kind === 'rota'
+                                ? 'bg-purple-100 text-purple-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {item.badge}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {dayRota.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-purple-600">
+                Synced Work Rota Shifts (+1hr Pre/Post Buffer)
+              </div>
+              {dayRota.map((r) => (
+                <div
+                  key={r.id}
+                  className="p-3.5 rounded-xl bg-purple-50 border border-purple-200 text-xs font-bold text-purple-900"
                 >
-                  📅 Add / Update Calendar
-                </button>
-                <span
-                  className={`px-3 py-1 rounded-full text-xs font-extrabold ${
+                  {r.title} —{' '}
+                  {r.allDay
+                    ? 'All Day'
+                    : `${minutesToTime(r.startMinutes)} – ${minutesToTime(r.endMinutes)}`}{' '}
+                  (Blocked:{' '}
+                  {r.allDay
+                    ? 'All Day'
+                    : `${minutesToTime(Math.max(0, r.startMinutes - 60))} – ${minutesToTime(
+                        Math.min(24 * 60, r.endMinutes + 60)
+                      )}`}
+                  )
+                </div>
+              ))}
+            </div>
+          )}
+
+          {dayUnavailability.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-amber-600">
+                Personal Unavailability
+              </div>
+              {dayUnavailability.map((u) => (
+                <div
+                  key={u.id}
+                  className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900"
+                >
+                  {u.reason} — {u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              Scheduled Lessons ({dayLessons.length})
+            </div>
+            {dayLessons.length === 0 ? (
+              <div className="text-center py-10 text-sm text-slate-400 border border-dashed border-slate-200 rounded-2xl">
+                No lessons scheduled on {formatDisplayDate(selectedDate)}.
+              </div>
+            ) : (
+              dayLessons.map((lesson) => (
+                <div
+                  key={lesson.id}
+                  className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
                     lesson.delivered
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : lesson.status === 'pending'
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-blue-100 text-blue-800'
+                      ? 'bg-emerald-50/60 border-emerald-200'
+                      : 'bg-blue-50/50 border-blue-200'
                   }`}
                 >
-                  {lesson.delivered ? 'COMPLETED' : lesson.status === 'pending' ? 'PENDING' : 'BOOKED'}
-                </span>
-              </div>
-            </div>
-          ))
-        )}
-      </div>
+                  <div>
+                    <div className="text-sm font-extrabold text-slate-900">
+                      {lesson.startTime} ({lesson.durationMinutes} mins) — {lesson.pupilName}
+                    </div>
+                    <div className="text-xs text-slate-600">
+                      Pick-up: {lesson.pickupAddress} • Drop-off: {lesson.dropoffAddress}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+                    <button
+                      type="button"
+                      onClick={() => downloadLessonIcs(lesson, 'PUBLISH')}
+                      className="px-3 py-1 rounded-xl border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                    >
+                      📅 Add / Update Calendar
+                    </button>
+                    <span
+                      className={`px-3 py-1 rounded-full text-xs font-extrabold ${
+                        lesson.delivered
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : lesson.status === 'pending'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-blue-100 text-blue-800'
+                      }`}
+                    >
+                      {lesson.delivered
+                        ? 'COMPLETED'
+                        : lesson.status === 'pending'
+                        ? 'PENDING'
+                        : 'BOOKED'}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -4441,6 +4768,14 @@ function InstructorPupilsDirectoryView({
   const [pupilPinDraft, setPupilPinDraft] = useState('');
   const [pupilPasswordResetDraft, setPupilPasswordResetDraft] = useState('');
 
+  // Theory & Practical Driving Test Drafts for Selected Pupil
+  const [theoryDateDraft, setTheoryDateDraft] = useState('');
+  const [theoryPassedDraft, setTheoryPassedDraft] = useState(false);
+  const [practicalDateDraft, setPracticalDateDraft] = useState('');
+  const [practicalTimeDraft, setPracticalTimeDraft] = useState('10:00');
+  const [practicalCentreDraft, setPracticalCentreDraft] = useState(TEST_CENTRES[0].name);
+  const [practicalPassedDraft, setPracticalPassedDraft] = useState(false);
+
   useEffect(() => {
     if (selectedPupil) {
       const cr = selectedPupil.customRates || {};
@@ -4452,6 +4787,12 @@ function InstructorPupilsDirectoryView({
       });
       setPupilPinDraft(selectedPupil.pupilPin || '');
       setPupilPasswordResetDraft('');
+      setTheoryDateDraft(selectedPupil.theoryTestDate || '');
+      setTheoryPassedDraft(Boolean(selectedPupil.theoryTestPassed));
+      setPracticalDateDraft(selectedPupil.practicalTestDate || '');
+      setPracticalTimeDraft(selectedPupil.practicalTestTime || '10:00');
+      setPracticalCentreDraft(selectedPupil.practicalTestCentre || TEST_CENTRES[0].name);
+      setPracticalPassedDraft(Boolean(selectedPupil.practicalTestPassed));
     }
   }, [selectedPupil?.id]);
 
@@ -4827,6 +5168,147 @@ function InstructorPupilsDirectoryView({
             </div>
           </div>
 
+          {/* DVSA Theory & Practical Driving Tests Card (Moved from Syllabus Tab) */}
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div>
+              <h3 className="text-base font-extrabold text-slate-900">
+                DVSA Theory & Practical Driving Tests
+              </h3>
+              <p className="text-xs text-slate-500">
+                Record {selectedPupil.name}’s Theory Test date and tick Passed once completed to unlock Practical Driving Test details.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              {/* Theory Test Box */}
+              <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-extrabold text-slate-900">1. DVSA Theory Test</span>
+                  {theoryPassedDraft && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2.5 py-0.5 rounded-full">
+                      <CheckCircle2 className="w-3 h-3" /> Passed
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Theory Test Date
+                  </label>
+                  <CalendarDateInput
+                    value={theoryDateDraft}
+                    onChange={setTheoryDateDraft}
+                    placeholder="Select theory test date"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2.5 text-xs font-bold text-slate-800 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    disabled={!theoryDateDraft}
+                    checked={theoryPassedDraft}
+                    onChange={(e) => setTheoryPassedDraft(e.target.checked)}
+                    className="w-4 h-4 rounded text-emerald-600"
+                  />
+                  <span>Passed on this date</span>
+                </label>
+              </div>
+
+              {/* Practical Driving Test Box */}
+              <div
+                className={`p-4 rounded-2xl border space-y-3 transition ${
+                  theoryPassedDraft
+                    ? 'border-blue-200 bg-blue-50/40'
+                    : 'border-slate-200 bg-slate-100/80 opacity-65'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-extrabold text-slate-900">
+                    2. DVSA Practical Driving Test
+                  </span>
+                  {!theoryPassedDraft && (
+                    <span className="text-[11px] font-bold text-slate-500">
+                      Pass Theory Test first to unlock
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">
+                      Driving Test Date
+                    </label>
+                    <CalendarDateInput
+                      value={practicalDateDraft}
+                      disabled={!theoryPassedDraft}
+                      onChange={setPracticalDateDraft}
+                      placeholder="Select driving test date"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">
+                      Test Time
+                    </label>
+                    <input
+                      type="time"
+                      disabled={!theoryPassedDraft}
+                      value={practicalTimeDraft}
+                      onChange={(e) => setPracticalTimeDraft(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm disabled:bg-slate-100"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    DVSA Test Centre
+                  </label>
+                  <select
+                    disabled={!theoryPassedDraft}
+                    value={practicalCentreDraft}
+                    onChange={(e) => setPracticalCentreDraft(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm disabled:bg-slate-100"
+                  >
+                    {TEST_CENTRES.map((tc) => (
+                      <option key={tc.id} value={tc.name}>
+                        {tc.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2.5 text-xs font-bold text-slate-800 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    disabled={!theoryPassedDraft}
+                    checked={practicalPassedDraft}
+                    onChange={(e) => setPracticalPassedDraft(e.target.checked)}
+                    className="w-4 h-4 rounded text-emerald-600"
+                  />
+                  <span>Practical Driving Test Passed</span>
+                </label>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={async () => {
+                await onUpdateAccount(selectedPupil.id, {
+                  theoryTestDate: normalizeDateStr(theoryDateDraft),
+                  theoryTestPassed: theoryPassedDraft,
+                  practicalTestDate: theoryPassedDraft ? normalizeDateStr(practicalDateDraft) : '',
+                  practicalTestTime: theoryPassedDraft ? practicalTimeDraft : '',
+                  practicalTestCentre: theoryPassedDraft ? practicalCentreDraft : '',
+                  practicalTestPassed: theoryPassedDraft ? practicalPassedDraft : false,
+                });
+                showToast(`Saved ${selectedPupil.name}'s test details!`);
+              }}
+              className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+            >
+              Save Pupil Test Dates
+            </button>
+          </div>
+
           {/* Custom Lesson Rates for This Pupil */}
           <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <div className="flex items-center justify-between">
@@ -5022,14 +5504,13 @@ function InstructorPupilsDirectoryView({
 }
 
 // ============================================================================
-// 13. DVSA PROGRESS SYLLABUS + THEORY & PRACTICAL DRIVING TEST BOOKING
+// 13. DVSA PROGRESS SYLLABUS (5-DOT INTERACTIVE SCALE)
 // ============================================================================
 function SyllabusFlowchartView({
   isInstructor,
   currentUser,
   accounts,
   onUpdateAccount,
-  onSaveTestsAndAutoBook,
   showToast,
 }) {
   const pupils = useMemo(() => accounts.filter((a) => a.role === 'pupil'), [accounts]);
@@ -5047,36 +5528,6 @@ function SyllabusFlowchartView({
     ? pupils.find((p) => p.id === selectedPupilId) || null
     : currentUser;
 
-  const [theoryDate, setTheoryDate] = useState(targetPupil?.theoryTestDate || '');
-  const [theoryPassed, setTheoryPassed] = useState(Boolean(targetPupil?.theoryTestPassed));
-  const [practicalDate, setPracticalDate] = useState(targetPupil?.practicalTestDate || '');
-  const [practicalTime, setPracticalTime] = useState(targetPupil?.practicalTestTime || '10:00');
-  const [practicalCentre, setPracticalCentre] = useState(
-    targetPupil?.practicalTestCentre || TEST_CENTRES[0].name
-  );
-  const [practicalPassed, setPracticalPassed] = useState(
-    Boolean(targetPupil?.practicalTestPassed)
-  );
-
-  useEffect(() => {
-    if (targetPupil) {
-      setTheoryDate(targetPupil.theoryTestDate || '');
-      setTheoryPassed(Boolean(targetPupil.theoryTestPassed));
-      setPracticalDate(targetPupil.practicalTestDate || '');
-      setPracticalTime(targetPupil.practicalTestTime || '10:00');
-      setPracticalCentre(targetPupil.practicalTestCentre || TEST_CENTRES[0].name);
-      setPracticalPassed(Boolean(targetPupil.practicalTestPassed));
-    }
-  }, [
-    targetPupil?.id,
-    targetPupil?.theoryTestDate,
-    targetPupil?.theoryTestPassed,
-    targetPupil?.practicalTestDate,
-    targetPupil?.practicalTestTime,
-    targetPupil?.practicalTestCentre,
-    targetPupil?.practicalTestPassed,
-  ]);
-
   if (!targetPupil) {
     return (
       <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400 text-sm">
@@ -5086,7 +5537,6 @@ function SyllabusFlowchartView({
   }
 
   const progressMap = targetPupil.progress || {};
-  const theoryLockedForPupil = !isInstructor && Boolean(targetPupil.theoryTestPassed);
 
   return (
     <div className="space-y-6">
@@ -5108,160 +5558,6 @@ function SyllabusFlowchartView({
           </select>
         </div>
       )}
-
-      {/* Theory Test & Practical Driving Test Card */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
-        <div>
-          <h2 className="text-lg font-extrabold text-slate-900">
-            DVSA Theory & Practical Driving Tests
-          </h2>
-          <p className="text-xs text-slate-500">
-            Enter your Theory Test date and tick Passed once completed to unlock Practical Driving Test booking.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {/* Theory Test Box */}
-          <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-extrabold text-slate-900">1. DVSA Theory Test</span>
-              {theoryLockedForPupil && (
-                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2.5 py-0.5 rounded-full">
-                  <Lock className="w-3 h-3" /> Passed & Locked
-                </span>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 mb-1">
-                Theory Test Date
-              </label>
-              <CalendarDateInput
-                value={theoryDate}
-                disabled={theoryLockedForPupil}
-                onChange={setTheoryDate}
-                placeholder="Select theory test date"
-              />
-            </div>
-
-            <label className="flex items-center gap-2.5 text-xs font-bold text-slate-800 cursor-pointer pt-1">
-              <input
-                type="checkbox"
-                disabled={theoryLockedForPupil || !theoryDate}
-                checked={theoryPassed}
-                onChange={(e) => setTheoryPassed(e.target.checked)}
-                className="w-4 h-4 rounded text-emerald-600"
-              />
-              <span>Passed on this date</span>
-            </label>
-          </div>
-
-          {/* Practical Driving Test Box */}
-          <div
-            className={`p-4 rounded-2xl border space-y-3 transition ${
-              theoryPassed
-                ? 'border-blue-200 bg-blue-50/40'
-                : 'border-slate-200 bg-slate-100/80 opacity-65'
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-extrabold text-slate-900">
-                2. DVSA Practical Driving Test
-              </span>
-              {!theoryPassed && (
-                <span className="text-[11px] font-bold text-slate-500">
-                  Pass Theory Test first to unlock
-                </span>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
-                  Driving Test Date
-                </label>
-                <CalendarDateInput
-                  value={practicalDate}
-                  minDate={getTodayDateStr()}
-                  disabled={!theoryPassed}
-                  onChange={setPracticalDate}
-                  placeholder="Select driving test date"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
-                  Test Time
-                </label>
-                <input
-                  type="time"
-                  disabled={!theoryPassed}
-                  value={practicalTime}
-                  onChange={(e) => setPracticalTime(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm disabled:bg-slate-100"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 mb-1">
-                DVSA Test Centre
-              </label>
-              <select
-                disabled={!theoryPassed}
-                value={practicalCentre}
-                onChange={(e) => setPracticalCentre(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm disabled:bg-slate-100"
-              >
-                {TEST_CENTRES.map((tc) => (
-                  <option key={tc.id} value={tc.name}>
-                    {tc.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <label className="flex items-center gap-2.5 text-xs font-bold text-slate-800 cursor-pointer pt-1">
-              <input
-                type="checkbox"
-                disabled={!theoryPassed}
-                checked={practicalPassed}
-                onChange={(e) => setPracticalPassed(e.target.checked)}
-                className="w-4 h-4 rounded text-emerald-600"
-              />
-              <span>Practical Driving Test Passed</span>
-            </label>
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={async () => {
-            if (isInstructor) {
-              await onUpdateAccount(targetPupil.id, {
-                theoryTestDate: normalizeDateStr(theoryDate),
-                theoryTestPassed: theoryPassed,
-                practicalTestDate: theoryPassed ? normalizeDateStr(practicalDate) : '',
-                practicalTestTime: theoryPassed ? practicalTime : '',
-                practicalTestCentre: theoryPassed ? practicalCentre : '',
-                practicalTestPassed: theoryPassed ? practicalPassed : false,
-              });
-              showToast('Pupil test record updated!');
-            } else {
-              await onSaveTestsAndAutoBook({
-                theoryTestDate: theoryDate,
-                theoryTestPassed: theoryPassed,
-                practicalTestDate: practicalDate,
-                practicalTestTime: practicalTime,
-                practicalTestCentre: practicalCentre,
-                practicalTestPassed: practicalPassed,
-              });
-            }
-          }}
-          className="px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm"
-        >
-          {isInstructor ? 'Save Pupil Test Dates' : 'Save Test Details & Check Diary Availability'}
-        </button>
-      </div>
 
       {/* DVSA Syllabus Topics */}
       <div className="space-y-4">
