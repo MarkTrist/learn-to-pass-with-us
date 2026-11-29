@@ -252,11 +252,12 @@ const DVSA_SYLLABUS = [
 ];
 
 const PROGRESS_LEVELS = [
-  { value: 0, label: 'Not Started', color: 'bg-slate-100 text-slate-600 border-slate-200' },
-  { value: 1, label: 'Introduced', color: 'bg-amber-50 text-amber-700 border-amber-200' },
-  { value: 2, label: 'Helped', color: 'bg-blue-50 text-blue-700 border-blue-200' },
-  { value: 3, label: 'Prompted', color: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-  { value: 4, label: 'Independent', color: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  { value: 0, label: 'Not Started', textColor: 'text-slate-500', dotColor: 'bg-slate-300', lineColor: 'bg-slate-300' },
+  { value: 1, label: 'Introduced', textColor: 'text-red-600', dotColor: 'bg-red-500', lineColor: 'bg-red-500' },
+  { value: 2, label: 'Under Full Instruction', textColor: 'text-orange-600', dotColor: 'bg-orange-500', lineColor: 'bg-orange-500' },
+  { value: 3, label: 'Prompted', textColor: 'text-orange-600', dotColor: 'bg-orange-500', lineColor: 'bg-orange-500' },
+  { value: 4, label: 'Seldom Prompted', textColor: 'text-orange-600', dotColor: 'bg-orange-500', lineColor: 'bg-orange-500' },
+  { value: 5, label: 'Independent', textColor: 'text-emerald-600', dotColor: 'bg-emerald-500', lineColor: 'bg-emerald-500' },
 ];
 
 const DEFAULT_TERMS_TEXT = `LEARN TO PASS WITH US — PUPIL TERMS & CONDITIONS
@@ -5182,50 +5183,91 @@ function SyllabusFlowchartView({
         {DVSA_SYLLABUS.map((section) => (
           <div
             key={section.category}
-            className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3"
+            className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4"
           >
             <h3 className="text-sm font-extrabold text-slate-900">{section.category}</h3>
-            <div className="space-y-2.5">
+            <div className="divide-y divide-slate-100">
               {section.topics.map((topic) => {
-                const currentLevel = Number(progressMap[topic.id]) || 0;
-                const badge = PROGRESS_LEVELS[currentLevel] || PROGRESS_LEVELS[0];
+                const rawLevel = Number(progressMap[topic.id]) || 0;
+                const currentLevel = Math.max(0, Math.min(5, rawLevel));
+                const activeMeta = PROGRESS_LEVELS[currentLevel] || PROGRESS_LEVELS[0];
+                const fillPercent = currentLevel <= 1 ? 0 : ((currentLevel - 1) / 4) * 100;
+
+                const handleSelectDot = async (dotValue) => {
+                  if (!isInstructor) return;
+                  // Clicking the already-selected dot resets back to Not Started (0)
+                  const nextVal = currentLevel === dotValue ? 0 : dotValue;
+                  const nextMeta = PROGRESS_LEVELS[nextVal] || PROGRESS_LEVELS[0];
+                  const nextProgress = {
+                    ...progressMap,
+                    [topic.id]: nextVal,
+                  };
+                  await onUpdateAccount(targetPupil.id, { progress: nextProgress });
+                  showToast(`Updated "${topic.title}" to ${nextMeta.label}`);
+                };
+
                 return (
                   <div
                     key={topic.id}
-                    className="p-3 rounded-xl border border-slate-100 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    className="py-4 first:pt-1 last:pb-1 space-y-2.5"
                   >
-                    <span className="text-xs font-bold text-slate-800">{topic.title}</span>
-                    {isInstructor ? (
-                      <div className="flex flex-wrap gap-1">
-                        {PROGRESS_LEVELS.map((lvl) => (
-                          <button
-                            key={lvl.value}
-                            type="button"
-                            onClick={async () => {
-                              const nextProgress = {
-                                ...progressMap,
-                                [topic.id]: lvl.value,
-                              };
-                              await onUpdateAccount(targetPupil.id, { progress: nextProgress });
-                              showToast(`Updated "${topic.title}" to ${lvl.label}`);
-                            }}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
-                              currentLevel === lvl.value
-                                ? 'bg-blue-600 text-white border-blue-600'
-                                : 'bg-white text-slate-600 border-slate-200 hover:border-blue-300'
-                            }`}
-                          >
-                            {lvl.label}
-                          </button>
-                        ))}
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-bold text-slate-900">{topic.title}</div>
+                        <div className={`text-xs font-semibold mt-0.5 ${activeMeta.textColor}`}>
+                          {activeMeta.label}
+                        </div>
                       </div>
-                    ) : (
-                      <span
-                        className={`px-3 py-1 rounded-full text-xs font-extrabold border self-start sm:self-center ${badge.color}`}
-                      >
-                        {badge.label}
-                      </span>
-                    )}
+                      {isInstructor && currentLevel > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectDot(0)}
+                          className="text-[11px] font-bold text-slate-400 hover:text-slate-600"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+
+                    {/* 5-Dot Horizontal Progress Scale */}
+                    <div className="relative flex items-center justify-between pt-1 pb-2 px-1">
+                      {/* Base Grey Line */}
+                      <div className="absolute left-3 right-3 h-1.5 bg-slate-200 rounded-full" />
+
+                      {/* Coloured Progress Fill Line */}
+                      {currentLevel >= 2 && (
+                        <div
+                          style={{ width: `calc(${fillPercent}% - 6px)` }}
+                          className={`absolute left-3 h-1.5 rounded-full transition-all duration-200 ${activeMeta.lineColor}`}
+                        />
+                      )}
+
+                      {/* 5 Clickable Dots (1=Introduced ... 5=Independent) */}
+                      {[1, 2, 3, 4, 5].map((dotNum) => {
+                        const isFilled = currentLevel >= dotNum;
+                        const dotStage = PROGRESS_LEVELS[dotNum];
+                        return (
+                          <button
+                            key={dotNum}
+                            type="button"
+                            disabled={!isInstructor}
+                            title={`${dotStage.label}${isInstructor ? ' (click again to reset to Not Started)' : ''}`}
+                            onClick={() => handleSelectDot(dotNum)}
+                            className={`relative z-10 w-5 h-5 rounded-full transition-transform duration-150 focus:outline-none ${
+                              isFilled ? activeMeta.dotColor : 'bg-slate-300'
+                            } ${
+                              currentLevel === dotNum
+                                ? 'ring-4 ring-white shadow-md scale-110'
+                                : ''
+                            } ${
+                              isInstructor
+                                ? 'cursor-pointer hover:scale-125'
+                                : 'cursor-default'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
                   </div>
                 );
               })}
