@@ -960,6 +960,23 @@ export default function App() {
     setTimeout(() => setToastMsg(''), 4000);
   };
 
+  // Support automatic Google Apps Script push via URL query (?rotaPush=base64Json)
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const pushedPayload = params.get('rotaPush');
+      if (pushedPayload) {
+        const decoded = JSON.parse(atob(pushedPayload));
+        if (Array.isArray(decoded)) {
+          handleImportRotaEvents(decoded, schoolSettings.rotaFeedUrl || 'Google Calendar Auto-Sync');
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
+      }
+    } catch (err) {
+      console.warn('Auto rota push parse warning:', err);
+    }
+  }, []);
+
   // Firebase Auth & Real-Time Firestore Listeners
   useEffect(() => {
     if (!hasRealFirebaseConfig || !authInstance || !dbInstance) return;
@@ -1271,6 +1288,65 @@ export default function App() {
     );
   };
 
+  // Custom Slot Request when no slots are available on a chosen date
+  const handleRequestCustomSlot = async ({
+    date,
+    startTime,
+    durationMinutes,
+    pickupArea,
+    pickupLocation,
+    dropoffArea,
+    dropoffLocation,
+    focusTopic,
+    note,
+  }) => {
+    if (!currentUser) return;
+    const dur = Number(durationMinutes) || 60;
+    const requestedLesson = {
+      pupilId: currentUser.id,
+      pupilName: currentUser.name,
+      pupilPhone: currentUser.phone || '',
+      date: normalizeDateStr(date),
+      startTime,
+      durationMinutes: dur,
+      pickupArea: pickupArea || currentUser.postcodeArea || 'PO19',
+      pickupLocation: pickupLocation || currentUser.homeAddress || pickupArea,
+      dropoffArea: dropoffArea || pickupArea || 'PO19',
+      dropoffLocation: dropoffLocation || pickupLocation || pickupArea,
+      focusTopic: focusTopic || 'General Driving',
+      status: 'pending',
+      isCustomSlotRequest: true,
+      requestNote: (note || '').trim(),
+      delivered: false,
+      price: getLessonPrice({ durationMinutes: dur }, schoolSettings, currentUser),
+      instructorNote: '',
+      createdAt: new Date().toISOString(),
+    };
+
+    if (hasRealFirebaseConfig && dbInstance) {
+      await addDoc(collection(dbInstance, 'lessons'), requestedLesson);
+    } else {
+      setLessons((prev) => [
+        ...prev,
+        { id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, ...requestedLesson },
+      ]);
+    }
+
+    const instructor = accounts.find((a) => a.role === 'instructor');
+    if (instructor) {
+      await handleSendMessage(
+        instructor.id,
+        `Custom Slot Request from ${currentUser.name}: Requested ${dur} mins on ${formatDisplayDate(
+          date
+        )} at ${startTime} (Pick-up: ${requestedLesson.pickupLocation}).${
+          note ? ` Note: "${note.trim()}"` : ''
+        } Review and approve or decline on your Home dashboard.`
+      );
+    }
+
+    showToast('Custom slot request sent to Mark for review!');
+  };
+
   // Practical Driving Test Booking with Diary Cross-Reference
   const handleScheduleDrivingTestBooking = async ({
     testDate,
@@ -1396,17 +1472,26 @@ export default function App() {
       );
     }
 
+    const isCustomReq = Boolean(lesson.isCustomSlotRequest);
     await handleSendMessage(
       lesson.pupilId,
       decision === 'confirmed'
-        ? `Driving Test Approved: Mark has approved your Practical Driving Test booking on ${formatDisplayDate(
+        ? isCustomReq
+          ? `Slot Request Approved: Mark has approved and booked your requested lesson on ${formatDisplayDate(
+              lesson.date
+            )} at ${lesson.startTime} (${lesson.durationMinutes} mins).`
+          : `Driving Test Approved: Mark has approved your Practical Driving Test booking on ${formatDisplayDate(
+              lesson.date
+            )} (pick-up at ${lesson.startTime} for ${lesson.testCentre || 'your test'}).`
+        : isCustomReq
+        ? `Slot Request Update: Mark could not fit in the requested slot on ${formatDisplayDate(
             lesson.date
-          )} (pick-up at ${lesson.startTime} for ${lesson.testCentre || 'your test'}).`
+          )} at ${lesson.startTime}. Please message Mark to arrange another time.`
         : `Driving Test Slot Update: Mark could not confirm the requested test slot on ${formatDisplayDate(
             lesson.date
           )} at ${lesson.startTime}. Please message Mark to arrange alternative cover.`
     );
-    showToast(`Test booking ${decision}.`);
+    showToast(isCustomReq ? `Slot request ${decision}.` : `Test booking ${decision}.`);
   };
 
   const handleMarkLessonDelivered = async (lessonId, instructorNote = '') => {
@@ -1839,6 +1924,7 @@ export default function App() {
             rotaEvents={rotaEvents}
             settings={schoolSettings}
             onCreateBookingRequest={handleCreateBookingRequest}
+            onRequestCustomSlot={handleRequestCustomSlot}
             onRescheduleLesson={handleRescheduleLesson}
             onCancelLesson={handleCancelLesson}
             onGoToSettings={() => setActiveTab('settings')}
@@ -2279,7 +2365,7 @@ function InstructorDashboardView({
       {pendingTestLessons.length > 0 && (
         <div className="bg-white rounded-2xl border border-amber-300 p-6 shadow-sm space-y-3">
           <h2 className="text-lg font-bold text-amber-900">
-            Practical Driving Test Bookings Awaiting Approval
+            Pending Slot &amp; Driving Test Requests Awaiting Approval
           </h2>
           {pendingTestLessons.map((l) => (
             <div
@@ -2289,13 +2375,20 @@ function InstructorDashboardView({
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-bold text-slate-900">{l.pupilName}</span>
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-900 text-white font-bold uppercase">
+                    {l.isCustomSlotRequest ? 'Custom Slot Request' : 'Driving Test'}
+                  </span>
                   <span className="text-xs px-2.5 py-0.5 rounded-full bg-amber-200 text-amber-900 font-bold">
                     {formatDisplayDate(l.date)} • Pick-up {l.startTime} ({l.durationMinutes} mins)
                   </span>
                 </div>
                 <p className="text-xs text-slate-700">{l.focusTopic}</p>
+                {l.requestNote && (
+                  <p className="text-xs text-amber-900 italic">Pupil Note: "{l.requestNote}"</p>
+                )}
                 <p className="text-xs text-slate-600">
-                  <strong>Pick-up &amp; Return:</strong> {l.pickupLocation || l.pickupArea}
+                  <strong>Pick-up:</strong> {l.pickupLocation || l.pickupArea} •{' '}
+                  <strong>Drop-off:</strong> {l.dropoffLocation || l.dropoffArea || l.pickupArea}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -2304,7 +2397,7 @@ function InstructorDashboardView({
                   onClick={() => onDecidePendingTestLesson(l.id, 'confirmed')}
                   className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
                 >
-                  Approve Test Booking
+                  {l.isCustomSlotRequest ? 'Approve & Book Slot' : 'Approve Test Booking'}
                 </button>
                 <button
                   type="button"
@@ -2423,6 +2516,7 @@ function PupilDashboardView({
   rotaEvents,
   settings,
   onCreateBookingRequest,
+  onRequestCustomSlot,
   onRescheduleLesson,
   onCancelLesson,
   onGoToSettings,
@@ -2434,6 +2528,11 @@ function PupilDashboardView({
   const [repeatIntervalWeeks, setRepeatIntervalWeeks] = useState(0); // 0, 1, 2, 3, 4
   const [repeatCount, setRepeatCount] = useState(4);
   const [focusTopic, setFocusTopic] = useState('Junctions, Roundabouts & Road Positioning');
+
+  // Custom Slot Request Form State (when no slots are available)
+  const [showCustomRequestForm, setShowCustomRequestForm] = useState(false);
+  const [customRequestTime, setCustomRequestTime] = useState('10:00');
+  const [customRequestNote, setCustomRequestNote] = useState('');
 
   // 10-Lesson Block Builder State
   const [blockDaysOfWeek, setBlockDaysOfWeek] = useState([6]); // Saturday default
@@ -2621,9 +2720,19 @@ function PupilDashboardView({
   const myUpcomingLessons = useMemo(
     () =>
       lessons
-        .filter((l) => l.pupilId === currentUser.id && l.status === 'confirmed' && !l.delivered)
+        .filter(
+          (l) =>
+            l.pupilId === currentUser.id &&
+            (l.status === 'confirmed' || l.status === 'pending') &&
+            !l.delivered
+        )
         .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`)),
     [lessons, currentUser.id]
+  );
+
+  const availableSlotCount = useMemo(
+    () => computedSlots.filter((s) => s.available).length,
+    [computedSlots]
   );
 
   const handleSingleOrRepeatSubmit = async (e) => {
@@ -2740,12 +2849,11 @@ function PupilDashboardView({
         <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="max-w-lg w-full bg-white rounded-3xl border border-slate-200 p-6 shadow-2xl space-y-4">
             <div>
-              <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-600">
-                Reschedule Lesson
-              </span>
-              <h3 className="text-lg font-extrabold text-slate-900 mt-0.5">
-                Pick a New Date &amp; Start Time
-              </h3>
+              <h3 className="text-lg font-extrabold text-slate-900">Reschedule Lesson</h3>
+              <p className="text-xs text-slate-500">
+                Choose a new date and available start time for your {rescheduleLesson.durationMinutes}
+                -minute lesson.
+              </p>
             </div>
 
             <div>
@@ -2762,7 +2870,7 @@ function PupilDashboardView({
 
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                Available Start Times on {formatDisplayDate(rescheduleDate)}
+                Available Start Times
               </label>
               <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 max-h-48 overflow-y-auto">
                 {rescheduleSlots.map((slot) => (
@@ -2776,7 +2884,7 @@ function PupilDashboardView({
                         ? 'bg-slate-100 text-slate-400 border-slate-200 line-through cursor-not-allowed'
                         : rescheduleTime === slot.startTime
                         ? 'bg-emerald-600 text-white border-emerald-600'
-                        : 'bg-white text-slate-800 border-slate-300 hover:border-emerald-500'
+                        : 'bg-white text-slate-800 border-slate-300'
                     }`}
                   >
                     {slot.startTime}
@@ -2791,7 +2899,7 @@ function PupilDashboardView({
                 onClick={() => setRescheduleLesson(null)}
                 className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-700"
               >
-                Close
+                Cancel
               </button>
               <button
                 type="button"
@@ -2800,96 +2908,69 @@ function PupilDashboardView({
                   await onRescheduleLesson(rescheduleLesson.id, rescheduleDate, rescheduleTime);
                   setRescheduleLesson(null);
                 }}
-                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-40"
+                className="px-5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold disabled:opacity-40"
               >
-                Confirm New Time
+                Confirm New Date &amp; Time
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Helpful Settings Tip */}
-      <div className="bg-sky-50 border border-sky-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <p className="text-xs sm:text-sm text-sky-900">
-          <strong>Tip:</strong> Need to save your full home address, add alternative pick-up/drop-off
-          locations, enter your driving licence details, or sync your calendar? Open{' '}
-          <strong>Settings (⚙️)</strong>.
-        </p>
-        <button
-          type="button"
-          onClick={onGoToSettings}
-          className="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold whitespace-nowrap self-start sm:self-auto"
-        >
-          Open Settings
-        </button>
-      </div>
-
-      {/* Booking Mode Card */}
+      {/* Book a Driving Lesson Card */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-slate-900">Book a Driving Lesson</h2>
+            <h2 className="text-xl font-bold text-slate-900">Book a Driving Lesson</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              1 hr: £{rates.rate1h} • 1.5 hrs: £{rates.rate1_5h} • 2 hrs: £{rates.rate2h} •
-              10-Lesson Block: £{rates.rateBlock10}
+              Book single, repeat, or a 10-lesson block within a 30-minute drive of Mark&apos;s
+              previous drop-off point.
             </p>
           </div>
-
-          <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl self-start">
+          {!currentUser.homeAddress && (
             <button
               type="button"
-              onClick={() => setBookingMode('single')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${
-                bookingMode === 'single'
-                  ? 'bg-slate-900 text-white shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+              onClick={onGoToSettings}
+              className="px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-800 text-xs font-bold hover:bg-amber-100 self-start sm:self-auto"
             >
-              Single / Repeat
+              + Add Your Home Street Address in Settings
             </button>
-            <button
-              type="button"
-              onClick={() => setBookingMode('block10')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${
-                bookingMode === 'block10'
-                  ? 'bg-slate-900 text-white shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              10-Lesson Block
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Shared Pick-Up, Drop-Off & Focus Controls */}
+        {/* Booking Mode Switcher */}
+        <div className="grid grid-cols-2 gap-2 p-1.5 bg-slate-100 rounded-2xl max-w-md">
+          <button
+            type="button"
+            onClick={() => setBookingMode('single')}
+            className={`py-2 px-3 rounded-xl text-xs font-bold transition-all ${
+              bookingMode === 'single'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Single / Repeat Lesson
+          </button>
+          <button
+            type="button"
+            onClick={() => setBookingMode('block10')}
+            className={`py-2 px-3 rounded-xl text-xs font-bold transition-all ${
+              bookingMode === 'block10'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            10-Lesson Block (£{rates.rateBlock10})
+          </button>
+        </div>
+
+        {/* Shared Pick-Up, Drop-Off & Focus Selectors */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1">Pick-Up Location</label>
             <select
               value={pickupChoiceId}
-              onChange={(e) => {
-                setPickupChoiceId(e.target.value);
-                setSelectedTime('');
-              }}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-            >
-              {locationOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">Drop-Off Location</label>
-            <select
-              value={dropoffChoiceId}
-              onChange={(e) => {
-                setDropoffChoiceId(e.target.value);
-                setSelectedTime('');
-              }}
+              onChange={(e) => setPickupChoiceId(e.target.value)}
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
             >
               {locationOptions.map((opt) => (
@@ -2902,8 +2983,23 @@ function PupilDashboardView({
 
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1">
-              Lesson Focus / Skill Goal
+              Drop-Off Location
             </label>
+            <select
+              value={dropoffChoiceId}
+              onChange={(e) => setDropoffChoiceId(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+            >
+              {locationOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">Lesson Focus</label>
             <input
               type="text"
               value={focusTopic}
@@ -2913,24 +3009,28 @@ function PupilDashboardView({
           </div>
         </div>
 
-        {/* MODE A: SINGLE OR REPEAT BOOKING */}
+        {/* MODE A: SINGLE OR REPEAT LESSON */}
         {bookingMode === 'single' && (
           <form onSubmit={handleSingleOrRepeatSubmit} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Start Date</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Start Lesson Date
+                </label>
                 <CalendarDateInput
                   value={selectedDate}
                   minDate={getTodayDateStr()}
-                  onChange={(d) => {
-                    setSelectedDate(d);
+                  onChange={(newDate) => {
+                    setSelectedDate(newDate);
                     setSelectedTime('');
                   }}
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Duration</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Lesson Duration
+                </label>
                 <select
                   value={durationMinutes}
                   onChange={(e) => {
@@ -2954,62 +3054,103 @@ function PupilDashboardView({
                   onChange={(e) => setRepeatIntervalWeeks(Number(e.target.value))}
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                 >
-                  <option value={0}>One-off Lesson (No Repeat)</option>
-                  <option value={1}>Repeat Every Week</option>
-                  <option value={2}>Repeat Every 2 Weeks</option>
-                  <option value={3}>Repeat Every 3 Weeks</option>
-                  <option value={4}>Repeat Every 4 Weeks</option>
+                  <option value={0}>One-off lesson (no repeat)</option>
+                  <option value={1}>Repeat every week</option>
+                  <option value={2}>Repeat every 2 weeks</option>
+                  <option value={3}>Repeat every 3 weeks</option>
+                  <option value={4}>Repeat every 4 weeks</option>
                 </select>
               </div>
             </div>
 
             {repeatIntervalWeeks > 0 && (
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="p-4 rounded-2xl bg-sky-50/70 border border-sky-200 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-bold text-slate-700">
-                    Number of Repeat Lessons:
-                  </label>
-                  <select
-                    value={repeatCount}
-                    onChange={(e) => setRepeatCount(Number(e.target.value))}
-                    className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-bold"
-                  >
-                    {[2, 3, 4, 5, 6, 8, 10].map((n) => (
-                      <option key={n} value={n}>
-                        {n} Lessons
-                      </option>
-                    ))}
-                  </select>
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-sky-800">
+                    Repeat Schedule (Every {repeatIntervalWeeks} week
+                    {repeatIntervalWeeks > 1 ? 's' : ''})
+                  </span>
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-bold text-slate-700">Number of lessons:</span>
+                    <select
+                      value={repeatCount}
+                      onChange={(e) => setRepeatCount(Number(e.target.value))}
+                      className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white font-bold"
+                    >
+                      {[2, 3, 4, 5, 6, 8, 10].map((n) => (
+                        <option key={n} value={n}>
+                          {n} lessons
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
-                {selectedTime && repeatPreview.length > 0 && (
+                {selectedTime ? (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {repeatPreview.map((occ) => (
                       <div
                         key={occ.date}
                         className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between ${
                           occ.available
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            ? 'bg-white border-emerald-200 text-slate-800'
                             : 'bg-red-50 border-red-200 text-red-700'
                         }`}
                       >
-                        <span className="font-semibold">
+                        <span className="font-bold">
                           {formatDisplayDate(occ.date)} • {occ.startTime}
                         </span>
                         <span className="font-bold">
-                          {occ.available ? '✓ Available' : '✕ Busy'}
+                          {occ.available ? '✓ Open' : `✕ ${occ.conflictReason}`}
                         </span>
                       </div>
                     ))}
                   </div>
+                ) : (
+                  <p className="text-xs text-slate-600">
+                    Select a start time below to preview all {repeatCount} recurring dates.
+                  </p>
                 )}
               </div>
             )}
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-2">
-                Available Start Times on {formatDisplayDate(selectedDate)}
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <label className="block text-xs font-bold text-slate-700">
+                  Available Start Times on {formatDisplayDate(selectedDate)}
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowCustomRequestForm((prev) => !prev)}
+                  className="text-xs font-bold text-amber-700 hover:text-amber-800 underline"
+                >
+                  {showCustomRequestForm
+                    ? 'Hide Custom Slot Request'
+                    : "Can't see your preferred time? Request a Slot"}
+                </button>
+              </div>
+
+              {availableSlotCount === 0 && (
+                <div className="mb-3 p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <div>
+                    <p className="text-xs sm:text-sm font-bold text-amber-900">
+                      No standard slots are open on {formatDisplayDate(selectedDate)}.
+                    </p>
+                    <p className="text-xs text-amber-800 mt-0.5">
+                      You can still submit a slot request with your preferred time and Mark will
+                      check if he can fit you in.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomRequestForm(true)}
+                    className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold whitespace-nowrap self-start sm:self-auto"
+                  >
+                    Request a Slot
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-3 sm:grid-cols-6 md:grid-cols-8 gap-2">
                 {computedSlots.map((slot) => {
                   const isSelected = selectedTime === slot.startTime;
@@ -3034,6 +3175,69 @@ function PupilDashboardView({
                 })}
               </div>
             </div>
+
+            {showCustomRequestForm && (
+              <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-300 space-y-3">
+                <div>
+                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-amber-900">
+                    Request a Custom Lesson Slot ({formatDisplayDate(selectedDate)})
+                  </h4>
+                  <p className="text-xs text-amber-800 mt-0.5">
+                    Choose the date and time you would like to book. Mark will receive your request
+                    and approve or message you back.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Preferred Time
+                    </label>
+                    <input
+                      type="time"
+                      value={customRequestTime}
+                      onChange={(e) => setCustomRequestTime(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Optional Note for Mark
+                    </label>
+                    <input
+                      type="text"
+                      value={customRequestNote}
+                      onChange={(e) => setCustomRequestNote(e.target.value)}
+                      placeholder="e.g. Flexible by 30 mins either side if needed"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!customRequestTime || !onRequestCustomSlot}
+                  onClick={async () => {
+                    await onRequestCustomSlot({
+                      date: selectedDate,
+                      startTime: customRequestTime,
+                      durationMinutes,
+                      pickupArea: pickupOption?.area || 'PO19',
+                      pickupLocation: pickupOption?.value || 'Chichester',
+                      dropoffArea: dropoffOption?.area || 'PO19',
+                      dropoffLocation: dropoffOption?.value || 'Chichester',
+                      focusTopic,
+                      note: customRequestNote,
+                    });
+                    setCustomRequestNote('');
+                    setShowCustomRequestForm(false);
+                  }}
+                  className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm disabled:opacity-40"
+                >
+                  Send Slot Request for {formatDisplayDate(selectedDate)} at {customRequestTime}
+                </button>
+              </div>
+            )}
 
             <button
               type="submit"
@@ -3223,8 +3427,14 @@ function PupilDashboardView({
                     <span className="font-bold text-slate-900">
                       {formatDisplayDate(l.date)} at {l.startTime} ({l.durationMinutes} mins)
                     </span>
-                    <span className="text-xs px-2.5 py-0.5 rounded-full font-bold uppercase bg-emerald-100 text-emerald-800">
-                      Confirmed
+                    <span
+                      className={`text-xs px-2.5 py-0.5 rounded-full font-bold uppercase ${
+                        l.status === 'pending'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {l.status === 'pending' ? 'Requested (Awaiting Approval)' : 'Confirmed'}
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 mt-1">
@@ -5776,6 +5986,80 @@ function AccountAndCalendarSettingsView({
                 >
                   Import Pasted .ics Text
                 </button>
+              </div>
+            </details>
+
+            <details className="text-xs text-slate-700 bg-indigo-50/70 border border-indigo-200 rounded-xl p-3.5">
+              <summary className="cursor-pointer font-extrabold text-indigo-950">
+                ⚡ Hands-Free Hourly Auto-Sync Setup (Free Google Apps Script)
+              </summary>
+              <div className="mt-2.5 space-y-2 leading-relaxed">
+                <p>
+                  Because Google locks permissions on imported Connecteam calendars, you can run
+                  this free script inside your own Google account to read your private Connecteam
+                  calendar every hour and push shifts straight into Firebase automatically:
+                </p>
+                <ol className="list-decimal ml-4 space-y-1">
+                  <li>
+                    Go to{' '}
+                    <a
+                      href="https://script.google.com/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-indigo-700 font-bold underline"
+                    >
+                      script.google.com
+                    </a>{' '}
+                    and click <strong>New project</strong>.
+                  </li>
+                  <li>
+                    Paste the script below (replace <code>YOUR_FIREBASE_PROJECT_ID</code> with your
+                    Firebase Project ID from Vercel), click <strong>Save</strong>, and click{' '}
+                    <strong>Run</strong> once to authorise Google Calendar access.
+                  </li>
+                  <li>
+                    Click the <strong>Triggers (⏰)</strong> icon on the left →{' '}
+                    <strong>+ Add Trigger</strong> → choose <code>syncConnecteamToDrivingApp</code>{' '}
+                    → <strong>Time-driven → Hour timer → Every hour</strong>.
+                  </li>
+                </ol>
+                <pre className="p-2.5 rounded-lg bg-slate-900 text-emerald-300 text-[11px] overflow-x-auto select-all">
+{`function syncConnecteamToDrivingApp() {
+  const CALENDAR_ID = "40fm8ke545of3e7e6583opmnj5sr2qbu@import.calendar.google.com";
+  const PROJECT_ID = "YOUR_FIREBASE_PROJECT_ID";
+  const cal = CalendarApp.getCalendarById(CALENDAR_ID);
+  const start = new Date();
+  const end = new Date(start.getTime() + 60 * 24 * 60 * 60 * 1000);
+  const events = cal.getEvents(start, end);
+  const baseUrl = "https://firestore.googleapis.com/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/rotaEvents";
+
+  const existing = JSON.parse(UrlFetchApp.fetch(baseUrl).getContentText());
+  (existing.documents || []).forEach(doc => {
+    UrlFetchApp.fetch("https://firestore.googleapis.com/v1/" + doc.name, { method: "delete" });
+  });
+
+  events.forEach(ev => {
+    const s = ev.getStartTime();
+    const e = ev.getEndTime();
+    const dStr = Utilities.formatDate(s, "Europe/London", "yyyy-MM-dd");
+    const st = Utilities.formatDate(s, "Europe/London", "HH:mm");
+    const et = Utilities.formatDate(e, "Europe/London", "HH:mm");
+    UrlFetchApp.fetch(baseUrl, {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify({
+        fields: {
+          date: { stringValue: dStr },
+          startTime: { stringValue: st },
+          endTime: { stringValue: et },
+          allDay: { booleanValue: ev.isAllDayEvent() },
+          title: { stringValue: ev.getTitle() || "Work Rota Shift" }
+        }
+      })
+    });
+  });
+}`}
+                </pre>
               </div>
             </details>
           </div>
