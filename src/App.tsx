@@ -1,48 +1,29 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Calendar,
-  Clock,
   CheckCircle2,
-  XCircle,
   AlertCircle,
   User,
   Users,
   Settings,
   LogOut,
-  Plus,
-  Trash2,
-  Edit3,
-  MessageSquare,
   Send,
   ShieldCheck,
   Car,
-  CreditCard,
-  PoundSterling,
   BookOpen,
-  FileText,
   ChevronLeft,
   ChevronRight,
   RefreshCw,
   MapPin,
-  Phone,
-  Mail,
   Eye,
   EyeOff,
-  Award,
-  Sparkles,
   ExternalLink,
   Upload,
-  Check,
   X,
-  Info,
   Lock,
-  Bell,
   CalendarDays,
-  ListChecks,
-  Repeat,
-  Ban,
-  ArrowRight,
-  HelpCircle,
+  Fingerprint,
+  KeyRound,
 } from 'lucide-react';
 import { initializeApp, getApps } from 'firebase/app';
 import {
@@ -54,10 +35,6 @@ import {
   updateDoc,
   deleteDoc,
   onSnapshot,
-  getDoc,
-  query,
-  where,
-  getDocs,
 } from 'firebase/firestore';
 import {
   getAuth,
@@ -72,7 +49,6 @@ const DEFAULT_DUMMY_API_KEY = 'AIzaSyDummyKeyForPreviewEnvironment12345';
 
 const getEnvVar = (key, fallback) => {
   try {
-    // Access Vite env safely without triggering ES2015 import.meta warnings
     const env = new Function(
       'try { return import.meta.env || {}; } catch (e) { return {}; }'
     )();
@@ -122,9 +98,6 @@ const auth = app ? getAuth(app) : null;
 // ============================================================================
 // CONSTANTS, SYLLABUS & DEFAULT TERMS
 // ============================================================================
-const INSTRUCTOR_EMAIL = 'learntopasswithus@gmail.com';
-const INSTRUCTOR_PASSCODE = 'PASS2026';
-
 const DEFAULT_ROTA_CALENDAR_ID =
   'b000018a5ca457877c10e7df7e3aa29c641736b1ef685c303efbe74fd9b46c46@group.calendar.google.com';
 
@@ -229,7 +202,7 @@ const DVSA_SYLLABUS_TOPICS = [
 ];
 
 // ============================================================================
-// UTILITY FUNCTIONS
+// UTILITY & BIOMETRIC WEBAUTHN HELPERS
 // ============================================================================
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -279,18 +252,14 @@ function formatDurationLabel(mins) {
   }`;
 }
 
-function extractPostcodeOutward(address = '') {
-  const match = String(address)
-    .toUpperCase()
-    .match(/\b([A-Z]{1,2}\d{1,2}[A-Z]?)\b/);
-  return match ? match[1] : '';
-}
-
 function isPostcodeCovered(addressOrPostcode = '') {
   const upper = String(addressOrPostcode).toUpperCase().trim();
   if (!upper) return false;
   return COVERED_POSTCODES.some(
-    (prefix) => upper === prefix || upper.startsWith(prefix + ' ') || upper.includes(prefix)
+    (prefix) =>
+      upper === prefix ||
+      upper.startsWith(prefix + ' ') ||
+      upper.includes(prefix)
   );
 }
 
@@ -300,6 +269,82 @@ function hoursUntilLesson(dateStr, startTime) {
   const [hh, mm] = startTime.split(':').map(Number);
   const lessonStart = new Date(y, (m || 1) - 1, d || 1, hh || 9, mm || 0);
   return (lessonStart.getTime() - Date.now()) / (1000 * 60 * 60);
+}
+
+function bufferToBase64Url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToUint8Array(base64url) {
+  const base64 = base64url.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64.padEnd(
+    base64.length + ((4 - (base64.length % 4)) % 4),
+    '='
+  );
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function enrollDeviceBiometric(user) {
+  if (
+    typeof window === 'undefined' ||
+    !window.PublicKeyCredential ||
+    !navigator.credentials
+  ) {
+    throw new Error('Biometrics / Passkeys are not supported on this browser.');
+  }
+  const challenge = new Uint8Array(32);
+  window.crypto.getRandomValues(challenge);
+  const userIdBytes = new TextEncoder().encode(
+    `${user.role}:${user.email || user.id}`
+  );
+
+  const credential = await navigator.credentials.create({
+    publicKey: {
+      challenge,
+      rp: { name: 'Learn To Pass With Us' },
+      user: {
+        id: userIdBytes,
+        name: user.email || user.name || 'user@learntopasswithus',
+        displayName: user.name || 'Portal User',
+      },
+      pubKeyCredParams: [
+        { alg: -7, type: 'public-key' },
+        { alg: -257, type: 'public-key' },
+      ],
+      authenticatorSelection: {
+        authenticatorAttachment: 'platform',
+        userVerification: 'required',
+      },
+      timeout: 60000,
+    },
+  });
+
+  if (!credential) {
+    throw new Error('Biometric setup was cancelled.');
+  }
+
+  const credentialId = bufferToBase64Url(credential.rawId);
+  localStorage.setItem(
+    'ltpwu_biometric_profile',
+    JSON.stringify({
+      credentialId,
+      userId: user.id,
+      role: user.role,
+      email: (user.email || '').toLowerCase(),
+      name: user.name,
+    })
+  );
+  return credentialId;
 }
 
 // Parse .ics text into normalized shift/event objects
@@ -312,7 +357,6 @@ function parseIcsEvents(icsText) {
 
   const parseIcsDateTime = (rawVal) => {
     const val = rawVal.split(':').pop().trim();
-    // YYYYMMDDTHHMMSSZ or YYYYMMDDTHHMMSS
     const dtMatch = val.match(
       /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/
     );
@@ -343,7 +387,6 @@ function parseIcsEvents(icsText) {
         allDay: false,
       };
     }
-    // YYYYMMDD (All-day)
     const dMatch = val.match(/^(\d{4})(\d{2})(\d{2})$/);
     if (dMatch) {
       const [, y, mo, d] = dMatch;
@@ -418,7 +461,7 @@ function computeSlotAvailability({
   if (!dateStr) return [];
   const [y, m, d] = dateStr.split('-').map(Number);
   const dayObj = new Date(y, (m || 1) - 1, d || 1);
-  const dayOfWeek = dayObj.getDay(); // 0=Sun..6=Sat
+  const dayOfWeek = dayObj.getDay();
 
   const enabledDays = Array.isArray(workingHours?.enabledDays)
     ? workingHours.enabledDays
@@ -433,7 +476,6 @@ function computeSlotAvailability({
   const todayStr = toLocalDateStr(new Date());
   const nowMinutes = new Date().getHours() * 60 + new Date().getMinutes();
 
-  // Build blocked intervals [start, end, reason]
   const blockedIntervals = [];
 
   // 1. Existing active driving lessons (+ 15 min travel buffer after)
@@ -498,12 +540,14 @@ function computeSlotAvailability({
       }
     });
 
-  // Generate candidate 30-min slots
   const slots = [];
-  for (let start = dayStartMins; start + durationMinutes <= dayEndMins; start += 30) {
+  for (
+    let start = dayStartMins;
+    start + durationMinutes <= dayEndMins;
+    start += 30
+  ) {
     const end = start + durationMinutes;
 
-    // Disallow past slots today (require at least 60 mins notice)
     if (dateStr < todayStr || (dateStr === todayStr && start <= nowMinutes + 60)) {
       continue;
     }
@@ -557,13 +601,21 @@ export default function App() {
   // Auth & User State
   const [dbReady, setDbReady] = useState(false);
   const [currentUser, setCurrentUser] = useState(null); // { id, role: 'instructor' | 'pupil', name, email, ... }
-  const [authMode, setAuthMode] = useState('login'); // 'login' | 'register' | 'instructor'
-  const [loginEmail, setLoginEmail] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [instructorPasscodeInput, setInstructorPasscodeInput] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
 
-  // Registration fields
+  // Top-level Auth Screen: 'signin' | 'signup'
+  const [authScreen, setAuthScreen] = useState('signin');
+  // Sign-In Method: 'password' | 'pin' | 'biometrics'
+  const [signInMethod, setSignInMethod] = useState('password');
+  const [signInEmail, setSignInEmail] = useState('');
+  const [signInPassword, setSignInPassword] = useState('');
+  const [signInPin, setSignInPin] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [biometricBusy, setBiometricBusy] = useState(false);
+
+  // Sign-Up Role: 'pupil' | 'instructor'
+  const [signUpRole, setSignUpRole] = useState('pupil');
+
+  // Pupil Sign-Up Fields
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPhone, setRegPhone] = useState('');
@@ -571,6 +623,14 @@ export default function App() {
   const [regPostcode, setRegPostcode] = useState('PO19');
   const [regTransmission, setRegTransmission] = useState('Manual');
   const [regPassword, setRegPassword] = useState('');
+  const [regPin, setRegPin] = useState('');
+
+  // Instructor Sign-Up Fields
+  const [instRegName, setInstRegName] = useState('');
+  const [instRegEmail, setInstRegEmail] = useState('');
+  const [instRegAdiNumber, setInstRegAdiNumber] = useState('');
+  const [instRegPassword, setInstRegPassword] = useState('');
+  const [instRegPin, setInstRegPin] = useState('');
 
   // Pupil Onboarding Wizard State (Steps 1, 2, 3)
   const [onboardingStep, setOnboardingStep] = useState(1);
@@ -582,6 +642,7 @@ export default function App() {
 
   // Firestore Collections State
   const [pupils, setPupils] = useState([]);
+  const [instructors, setInstructors] = useState([]);
   const [lessons, setLessons] = useState([]);
   const [rotaEvents, setRotaEvents] = useState([]);
   const [unavailability, setUnavailability] = useState([]);
@@ -690,12 +751,27 @@ export default function App() {
     const unsubPupils = onSnapshot(collection(db, 'pupils'), (snap) => {
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       setPupils(list);
-      // Sync currentUser if logged in as pupil
       setCurrentUser((prev) => {
         if (prev?.role === 'pupil') {
           const fresh = list.find((p) => p.id === prev.id);
           if (fresh) {
             const merged = { ...fresh, role: 'pupil' };
+            localStorage.setItem('ltpwu_session_user', JSON.stringify(merged));
+            return merged;
+          }
+        }
+        return prev;
+      });
+    });
+
+    const unsubInstructors = onSnapshot(collection(db, 'instructors'), (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      setInstructors(list);
+      setCurrentUser((prev) => {
+        if (prev?.role === 'instructor') {
+          const fresh = list.find((i) => i.id === prev.id);
+          if (fresh) {
+            const merged = { ...fresh, role: 'instructor' };
             localStorage.setItem('ltpwu_session_user', JSON.stringify(merged));
             return merged;
           }
@@ -741,6 +817,7 @@ export default function App() {
 
     return () => {
       unsubPupils();
+      unsubInstructors();
       unsubLessons();
       unsubRota();
       unsubUnavail();
@@ -750,32 +827,29 @@ export default function App() {
   }, [dbReady]);
 
   // ============================================================================
-  // ROTA SYNC HELPER (Server-side /api/sync-rota with CORS fallback)
+  // ROTA SYNC HELPER
   // ============================================================================
-  const syncRotaFromUrl = async (customUrl, silent = false) => {
+  const syncRotaFromUrl = async (urlOverride, silent = false) => {
+    const targetUrl = (urlOverride || schoolSettings.rotaUrl || '').trim();
+    if (!targetUrl) return;
     if (isPreviewDemoMode) {
       if (!silent) {
         showToast(
-          'Rota URL sync is disabled in preview mode. Upload a .ics file manually or test on your live Vercel URL.',
+          'Rota sync is paused in local preview mode—active on live deployment.',
           'info'
         );
       }
-      return 0;
-    }
-
-    const target = (customUrl || schoolSettings.rotaUrl || '').trim();
-    if (!target) {
-      if (!silent) showToast('Please enter a valid .ics calendar URL first.', 'error');
-      return 0;
+      return;
     }
 
     try {
       let icsText = '';
-      // 1. Try Vercel serverless proxy first
       try {
-        const proxyRes = await fetch(
-          `/api/sync-rota?url=${encodeURIComponent(target)}`
-        );
+        const proxyRes = await fetch('/api/sync-rota', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: targetUrl }),
+        });
         if (proxyRes.ok) {
           icsText = await proxyRes.text();
         }
@@ -783,108 +857,261 @@ export default function App() {
         // fallback below
       }
 
-      // 2. Fallback to AllOrigins CORS proxy (useful in StackBlitz preview)
       if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
-        try {
-          const altRes = await fetch(
-            `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`
-          );
-          if (altRes.ok) {
-            icsText = await altRes.text();
-          }
-        } catch {
-          // ignore network block in sandboxed previews
+        const directRes = await fetch(targetUrl);
+        if (directRes.ok) {
+          icsText = await directRes.text();
         }
       }
 
       if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
         if (!silent) {
           showToast(
-            'Could not read .ics feed. Ensure your Google Calendar is set to public or use the secret iCal URL.',
+            'Could not fetch .ics feed from URL. Check sharing settings or upload the .ics file.',
             'error'
           );
         }
-        return 0;
+        return;
       }
 
       const parsed = parseIcsEvents(icsText);
-      // Clear previous 'connecteam-ics' docs and write fresh ones
       if (db) {
-        const existingSnap = await getDocs(
-          query(
-            collection(db, 'rotaEvents'),
-            where('source', '==', 'connecteam-ics')
-          )
-        );
-        await Promise.all(existingSnap.docs.map((d) => deleteDoc(d.ref)));
         await Promise.all(
           parsed.map((ev) =>
-            setDoc(doc(db, 'rotaEvents', ev.id.replace(/[^a-zA-Z0-9_-]/g, '_')), ev)
+            setDoc(
+              doc(db, 'rotaEvents', ev.id.replace(/[^a-zA-Z0-9_-]/g, '_')),
+              ev
+            )
           )
         );
+      } else {
+        setRotaEvents(parsed);
       }
 
       if (!silent) {
-        showToast(`Synced ${parsed.length} work shift(s) from Connecteam calendar.`);
+        showToast(`Synced ${parsed.length} shift(s) from your work rota.`);
       }
-      return parsed.length;
-    } catch {
-      if (!silent) showToast('Rota sync could not reach the calendar server.', 'error');
-      return 0;
+    } catch (err) {
+      if (!silent) {
+        console.warn('Rota sync failed:', err?.message || err);
+        showToast('Could not sync rota URL.', 'error');
+      }
     }
   };
 
-  // Auto-sync rota once on load if rotaUrl is configured
-  const hasAutoSyncedRef = useRef(false);
-  useEffect(() => {
-    if (dbReady && schoolSettings.rotaUrl && !hasAutoSyncedRef.current) {
-      hasAutoSyncedRef.current = true;
-      syncRotaFromUrl(schoolSettings.rotaUrl, true);
-    }
-  }, [dbReady, schoolSettings.rotaUrl]);
-
   // ============================================================================
-  // AUTH HANDLERS
+  // UNIFIED SIGN IN (Password, 4-Digit PIN, or Biometrics) & SIGN UP
   // ============================================================================
-  const handlePupilLogin = (e) => {
-    e.preventDefault();
-    const cleanEmail = loginEmail.trim().toLowerCase();
-    if (cleanEmail === INSTRUCTOR_EMAIL) {
-      setAuthMode('instructor');
-      return;
-    }
-    const found = pupils.find(
-      (p) => (p.email || '').trim().toLowerCase() === cleanEmail
-    );
-    if (!found) {
-      showToast('No pupil account found with that email address.', 'error');
-      return;
-    }
-    if (found.password && found.password !== loginPassword) {
-      showToast('Incorrect password. Please try again.', 'error');
-      return;
-    }
-    const sessionUser = { ...found, role: 'pupil' };
+  const completeUserSession = (userObj, role, welcomeMsg) => {
+    const sessionUser = { ...userObj, role };
     setCurrentUser(sessionUser);
     localStorage.setItem('ltpwu_session_user', JSON.stringify(sessionUser));
-    showToast(`Welcome back, ${found.name}!`);
+    setSignInPassword('');
+    setSignInPin('');
+    if (welcomeMsg) showToast(welcomeMsg);
   };
 
-  const handleInstructorLogin = (e) => {
+  const handleUnifiedSignIn = (e) => {
     e.preventDefault();
-    if (instructorPasscodeInput.trim() !== INSTRUCTOR_PASSCODE) {
-      showToast('Invalid instructor passcode.', 'error');
+    const cleanEmail = signInEmail.trim().toLowerCase();
+
+    if (signInMethod === 'password') {
+      if (!cleanEmail || !signInPassword) {
+        showToast('Please enter your email address and password.', 'error');
+        return;
+      }
+
+      const matchedInstructor = instructors.find(
+        (i) => (i.email || '').trim().toLowerCase() === cleanEmail
+      );
+      if (matchedInstructor) {
+        if (matchedInstructor.password !== signInPassword) {
+          showToast('Incorrect password. Please try again.', 'error');
+          return;
+        }
+        completeUserSession(
+          matchedInstructor,
+          'instructor',
+          `Welcome back, ${matchedInstructor.name}!`
+        );
+        return;
+      }
+
+      const matchedPupil = pupils.find(
+        (p) => (p.email || '').trim().toLowerCase() === cleanEmail
+      );
+      if (!matchedPupil) {
+        showToast(
+          'No account found with that email address. Please sign up first.',
+          'error'
+        );
+        return;
+      }
+      if (matchedPupil.password && matchedPupil.password !== signInPassword) {
+        showToast('Incorrect password. Please try again.', 'error');
+        return;
+      }
+      completeUserSession(
+        matchedPupil,
+        'pupil',
+        `Welcome back, ${matchedPupil.name}!`
+      );
       return;
     }
-    const instUser = {
-      id: 'instructor-admin',
-      role: 'instructor',
-      name: 'Instructor Admin',
-      email: INSTRUCTOR_EMAIL,
-    };
-    setCurrentUser(instUser);
-    localStorage.setItem('ltpwu_session_user', JSON.stringify(instUser));
-    showToast('Signed in to Instructor Portal.');
+
+    if (signInMethod === 'pin') {
+      const cleanPin = signInPin.trim();
+      if (!/^\d{4}$/.test(cleanPin)) {
+        showToast('Please enter your 4-digit PIN.', 'error');
+        return;
+      }
+
+      const instMatches = instructors.filter((i) => {
+        const emailOk =
+          !cleanEmail || (i.email || '').trim().toLowerCase() === cleanEmail;
+        return emailOk && String(i.pin || '') === cleanPin;
+      });
+      const pupilMatches = pupils.filter((p) => {
+        const emailOk =
+          !cleanEmail || (p.email || '').trim().toLowerCase() === cleanEmail;
+        return emailOk && String(p.pin || '') === cleanPin;
+      });
+
+      const totalMatches = instMatches.length + pupilMatches.length;
+      if (totalMatches === 0) {
+        showToast(
+          'No account matched that 4-digit PIN. Check your email or PIN.',
+          'error'
+        );
+        return;
+      }
+      if (totalMatches > 1 && !cleanEmail) {
+        showToast(
+          'More than one user has that PIN — enter your email address above as well.',
+          'info'
+        );
+        return;
+      }
+
+      if (instMatches.length === 1) {
+        completeUserSession(
+          instMatches[0],
+          'instructor',
+          `Signed in with PIN as ${instMatches[0].name}.`
+        );
+      } else {
+        completeUserSession(
+          pupilMatches[0],
+          'pupil',
+          `Welcome back, ${pupilMatches[0].name}!`
+        );
+      }
+    }
+  };
+
+  const handleBiometricSignIn = async () => {
+    if (
+      typeof window === 'undefined' ||
+      !window.PublicKeyCredential ||
+      !navigator.credentials
+    ) {
+      showToast(
+        'Biometric sign-in is not supported on this browser/device.',
+        'error'
+      );
+      return;
+    }
+
+    let savedBio = null;
+    try {
+      const raw = localStorage.getItem('ltpwu_biometric_profile');
+      if (raw) savedBio = JSON.parse(raw);
+    } catch {
+      savedBio = null;
+    }
+
+    const cleanEmail = signInEmail.trim().toLowerCase();
+    const targetUser = cleanEmail
+      ? instructors.find(
+          (i) => (i.email || '').trim().toLowerCase() === cleanEmail
+        ) ||
+        pupils.find((p) => (p.email || '').trim().toLowerCase() === cleanEmail)
+      : savedBio
+      ? instructors.find((i) => i.id === savedBio.userId) ||
+        pupils.find((p) => p.id === savedBio.userId)
+      : null;
+
+    const credId = targetUser?.biometricCredentialId || savedBio?.credentialId;
+    if (!credId) {
+      showToast(
+        'Biometrics is not set up on this device yet. Sign in with your password or PIN once, then tap "Enable Biometrics" in your profile/settings.',
+        'info'
+      );
+      return;
+    }
+
+    setBiometricBusy(true);
+    try {
+      const challenge = new Uint8Array(32);
+      window.crypto.getRandomValues(challenge);
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge,
+          allowCredentials: [
+            {
+              id: base64UrlToUint8Array(credId),
+              type: 'public-key',
+            },
+          ],
+          userVerification: 'required',
+          timeout: 60000,
+        },
+      });
+
+      if (!assertion) {
+        throw new Error('Biometric verification cancelled.');
+      }
+
+      const matchedInst = instructors.find(
+        (i) =>
+          i.biometricCredentialId === credId ||
+          (savedBio?.role === 'instructor' && i.id === savedBio.userId)
+      );
+      if (matchedInst) {
+        completeUserSession(
+          matchedInst,
+          'instructor',
+          `Signed in with Biometrics as ${matchedInst.name}.`
+        );
+        return;
+      }
+
+      const matchedPupil = pupils.find(
+        (p) =>
+          p.biometricCredentialId === credId ||
+          (savedBio?.role === 'pupil' && p.id === savedBio.userId)
+      );
+      if (matchedPupil) {
+        completeUserSession(
+          matchedPupil,
+          'pupil',
+          `Welcome back, ${matchedPupil.name}!`
+        );
+        return;
+      }
+
+      showToast(
+        'Biometric verified, but matching account was not found. Sign in with password once to re-link.',
+        'error'
+      );
+    } catch (err) {
+      showToast(
+        err?.message || 'Biometric sign-in was cancelled or failed.',
+        'error'
+      );
+    } finally {
+      setBiometricBusy(false);
+    }
   };
 
   const handlePupilRegister = async (e) => {
@@ -894,6 +1121,10 @@ export default function App() {
       showToast('Please complete all required fields.', 'error');
       return;
     }
+    if (regPin && !/^\d{4}$/.test(regPin.trim())) {
+      showToast('Quick-login PIN must be 4 digits (e.g. 1234).', 'error');
+      return;
+    }
     if (!isPostcodeCovered(regPostcode)) {
       showToast(
         `Sorry, we currently cover ${COVERED_POSTCODES.join(', ')}.`,
@@ -901,12 +1132,18 @@ export default function App() {
       );
       return;
     }
-    const exists = pupils.some(
-      (p) => (p.email || '').trim().toLowerCase() === cleanEmail
-    );
+    const exists =
+      pupils.some((p) => (p.email || '').trim().toLowerCase() === cleanEmail) ||
+      instructors.some(
+        (i) => (i.email || '').trim().toLowerCase() === cleanEmail
+      );
     if (exists) {
-      showToast('An account with this email already exists. Please sign in.', 'error');
-      setAuthMode('login');
+      showToast(
+        'An account with this email already exists. Please sign in.',
+        'error'
+      );
+      setAuthScreen('signin');
+      setSignInEmail(cleanEmail);
       return;
     }
 
@@ -918,6 +1155,7 @@ export default function App() {
       postcode: regPostcode,
       transmission: regTransmission,
       password: regPassword,
+      pin: regPin.trim() || '',
       hourlyRate: Number(schoolSettings.hourlyRate || 38),
       blockHoursRemaining: 0,
       licenceNumber: '',
@@ -927,34 +1165,90 @@ export default function App() {
       licenceVerified: false,
       termsAccepted: false,
       onboardingCompleted: false,
-      theoryPassed: false,
-      theoryDate: '',
-      practicalTestDate: '',
-      practicalTestTime: '',
-      practicalTestCentre: 'Chichester',
       syllabusProgress: {},
       savedLocations: [],
       createdAt: new Date().toISOString(),
     };
 
     try {
-      const docRef = await addDoc(collection(db, 'pupils'), newPupilData);
-      const sessionUser = { id: docRef.id, ...newPupilData, role: 'pupil' };
-      setCurrentUser(sessionUser);
+      let createdId = `pupil-${Date.now()}`;
+      if (db && !isPreviewDemoMode) {
+        const docRef = await addDoc(collection(db, 'pupils'), newPupilData);
+        createdId = docRef.id;
+      } else {
+        setPupils((prev) => [...prev, { id: createdId, ...newPupilData }]);
+      }
       setOnboardingStep(1);
-      localStorage.setItem('ltpwu_session_user', JSON.stringify(sessionUser));
-      showToast('Account created! Complete the 3 quick steps to start booking.');
+      completeUserSession(
+        { id: createdId, ...newPupilData },
+        'pupil',
+        'Account created! Complete the 3 quick steps to start booking.'
+      );
     } catch (err) {
-      console.error('Registration failed:', err);
-      showToast('Could not create account. Please try again.', 'error');
+      console.error('Pupil registration failed:', err);
+      showToast('Could not create pupil account. Please try again.', 'error');
+    }
+  };
+
+  const handleInstructorSignUp = async (e) => {
+    e.preventDefault();
+    const cleanEmail = instRegEmail.trim().toLowerCase();
+    if (!instRegName.trim() || !cleanEmail || !instRegPassword.trim()) {
+      showToast('Please enter your name, email, and password.', 'error');
+      return;
+    }
+    if (instRegPin && !/^\d{4}$/.test(instRegPin.trim())) {
+      showToast('Quick-login PIN must be 4 digits.', 'error');
+      return;
+    }
+    const alreadyExists =
+      instructors.some(
+        (i) => (i.email || '').trim().toLowerCase() === cleanEmail
+      ) ||
+      pupils.some((p) => (p.email || '').trim().toLowerCase() === cleanEmail);
+    if (alreadyExists) {
+      showToast(
+        'An account with this email already exists. Please sign in.',
+        'error'
+      );
+      setAuthScreen('signin');
+      setSignInEmail(cleanEmail);
+      return;
+    }
+
+    const newInstPayload = {
+      name: instRegName.trim(),
+      email: cleanEmail,
+      adiNumber: instRegAdiNumber.trim().toUpperCase(),
+      password: instRegPassword,
+      pin: instRegPin.trim() || '',
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      let createdId = `inst-${Date.now()}`;
+      if (db && !isPreviewDemoMode) {
+        const ref = await addDoc(collection(db, 'instructors'), newInstPayload);
+        createdId = ref.id;
+      } else {
+        setInstructors((prev) => [...prev, { id: createdId, ...newInstPayload }]);
+      }
+      completeUserSession(
+        { id: createdId, ...newInstPayload },
+        'instructor',
+        `Instructor account created! Welcome, ${newInstPayload.name}.`
+      );
+    } catch (err) {
+      console.error('Instructor sign-up failed:', err);
+      showToast('Could not create instructor account.', 'error');
     }
   };
 
   const handleLogout = () => {
     setCurrentUser(null);
     localStorage.removeItem('ltpwu_session_user');
-    setLoginPassword('');
-    setInstructorPasscodeInput('');
+    setSignInPassword('');
+    setSignInPin('');
   };
 
   // Complete 3-Step Pupil Onboarding Wizard
@@ -967,31 +1261,39 @@ export default function App() {
 
     const cleanLicence = obLicenceNumber.trim().toUpperCase();
     const cleanCode = obCheckCode.trim().toUpperCase();
+    const updates = {
+      licenceNumber: cleanLicence || currentUser.licenceNumber || '',
+      licenceExpiry: obLicenceExpiry || currentUser.licenceExpiry || '',
+      wearsGlasses: Boolean(obWearsGlasses),
+      dvlaCheckCode: cleanCode || currentUser.dvlaCheckCode || '',
+      termsAccepted: true,
+      termsAcceptedAt: new Date().toISOString(),
+      onboardingCompleted: true,
+    };
 
     try {
-      await updateDoc(doc(db, 'pupils', currentUser.id), {
-        licenceNumber: cleanLicence || currentUser.licenceNumber || '',
-        licenceExpiry: obLicenceExpiry || currentUser.licenceExpiry || '',
-        wearsGlasses: Boolean(obWearsGlasses),
-        dvlaCheckCode: cleanCode || currentUser.dvlaCheckCode || '',
-        termsAccepted: true,
-        termsAcceptedAt: new Date().toISOString(),
-        onboardingCompleted: true,
-      });
-
-      // Automatically send DVSA Check Code to Instructor Inbox if provided
-      if (cleanCode) {
-        await addDoc(collection(db, 'messages'), {
-          pupilId: currentUser.id,
-          pupilName: currentUser.name,
-          senderRole: 'pupil',
-          text: `Onboarding completed! My DVSA Licence Check Code is: ${cleanCode}${
-            cleanLicence ? ` (Driver No: ${cleanLicence})` : ''
-          }`,
-          createdAt: new Date().toISOString(),
-          readByInstructor: false,
-          readByPupil: true,
-        });
+      if (db && !isPreviewDemoMode) {
+        await updateDoc(doc(db, 'pupils', currentUser.id), updates);
+        if (cleanCode) {
+          await addDoc(collection(db, 'messages'), {
+            pupilId: currentUser.id,
+            pupilName: currentUser.name,
+            senderRole: 'pupil',
+            text: `Onboarding completed! My DVSA Licence Check Code is: ${cleanCode}${
+              cleanLicence ? ` (Driver No: ${cleanLicence})` : ''
+            }`,
+            createdAt: new Date().toISOString(),
+            readByInstructor: false,
+            readByPupil: true,
+          });
+        }
+      } else {
+        setPupils((prev) =>
+          prev.map((p) => (p.id === currentUser.id ? { ...p, ...updates } : p))
+        );
+        const updatedUser = { ...currentUser, ...updates };
+        setCurrentUser(updatedUser);
+        localStorage.setItem('ltpwu_session_user', JSON.stringify(updatedUser));
       }
 
       setPupilTab('book');
@@ -1011,7 +1313,7 @@ export default function App() {
     durationMinutes,
     pickupAddress,
     notes,
-    paymentChoice, // 'stripe_online' | 'cash' | 'block_credit'
+    paymentChoice,
   }) => {
     if (!currentUser || currentUser.role !== 'pupil') return;
 
@@ -1019,7 +1321,6 @@ export default function App() {
     const hoursPerLesson = durationMinutes / 60;
     const pricePerLesson = Math.round(rate * hoursPerLesson * 100) / 100;
 
-    // Verify all selected dates are still available
     for (const dStr of datesList) {
       const slots = computeSlotAvailability({
         dateStr: dStr,
@@ -1046,7 +1347,8 @@ export default function App() {
       const useBlockCredit =
         paymentChoice === 'block_credit' && remainingCredits >= hoursPerLesson;
       if (useBlockCredit) {
-        remainingCredits = Math.round((remainingCredits - hoursPerLesson) * 100) / 100;
+        remainingCredits =
+          Math.round((remainingCredits - hoursPerLesson) * 100) / 100;
       }
 
       const lessonPayload = {
@@ -1077,14 +1379,24 @@ export default function App() {
         createdAt: new Date().toISOString(),
       };
 
-      const ref = await addDoc(collection(db, 'lessons'), lessonPayload);
-      createdIds.push(ref.id);
+      if (db && !isPreviewDemoMode) {
+        const ref = await addDoc(collection(db, 'lessons'), lessonPayload);
+        createdIds.push(ref.id);
+      } else {
+        const localId = `lesson-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 6)}`;
+        setLessons((prev) => [...prev, { id: localId, ...lessonPayload }]);
+        createdIds.push(localId);
+      }
     }
 
     if (paymentChoice === 'block_credit') {
-      await updateDoc(doc(db, 'pupils', currentUser.id), {
-        blockHoursRemaining: remainingCredits,
-      });
+      if (db && !isPreviewDemoMode) {
+        await updateDoc(doc(db, 'pupils', currentUser.id), {
+          blockHoursRemaining: remainingCredits,
+        });
+      }
       showToast(
         `Booked ${datesList.length} lesson(s) using your 10-hour block credit!`
       );
@@ -1115,7 +1427,6 @@ export default function App() {
           window.location.href = data.url;
           return;
         }
-        // Fallback to static Stripe Payment Link if configured in Settings
         const linkMap = schoolSettings.stripeLinks || {};
         const fallbackLink =
           durationMinutes === 60
@@ -1131,7 +1442,8 @@ export default function App() {
         }
         showToast(
           `Lesson reserved! Stripe error: ${
-            data?.error || 'Could not start online checkout. You can pay cash on the lesson.'
+            data?.error ||
+            'Could not start online checkout. You can pay cash on the lesson.'
           }`,
           'error'
         );
@@ -1159,11 +1471,12 @@ export default function App() {
     const isWithin48Hrs = cancelledByRole === 'pupil' && hrsLeft < 48;
 
     try {
-      // Refund block credit if cancelled > 48h in advance
       if (
         lesson.paymentMethod === 'block_credit' &&
         !isWithin48Hrs &&
-        lesson.pupilId
+        lesson.pupilId &&
+        db &&
+        !isPreviewDemoMode
       ) {
         const pupilObj = pupils.find((p) => p.id === lesson.pupilId);
         if (pupilObj) {
@@ -1176,8 +1489,7 @@ export default function App() {
       }
 
       const lateCashOwed = isWithin48Hrs && !lesson.paid;
-
-      await updateDoc(doc(db, 'lessons', lesson.id), {
+      const updates = {
         status: 'cancelled',
         cancelledAt: new Date().toISOString(),
         cancelledBy: cancelledByRole,
@@ -1188,7 +1500,15 @@ export default function App() {
             ? 'Late Cancellation (Fee Retained)'
             : 'Late Cancellation — Cash Fee Owed Next Lesson'
           : 'Cancelled (>48h Notice)',
-      });
+      };
+
+      if (db && !isPreviewDemoMode) {
+        await updateDoc(doc(db, 'lessons', lesson.id), updates);
+      } else {
+        setLessons((prev) =>
+          prev.map((l) => (l.id === lesson.id ? { ...l, ...updates } : l))
+        );
+      }
 
       if (isWithin48Hrs) {
         showToast(
@@ -1226,7 +1546,7 @@ export default function App() {
   }, [messages, currentUser]);
 
   // ============================================================================
-  // RENDER: LOADING / AUTH / 3-STEP PUPIL ONBOARDING
+  // RENDER: LOADING / SIGN IN & SIGN UP / 3-STEP PUPIL ONBOARDING
   // ============================================================================
   if (!dbReady) {
     return (
@@ -1239,7 +1559,7 @@ export default function App() {
     );
   }
 
-  // LOGIN / REGISTER SCREEN
+  // UNIFIED SIGN IN / SIGN UP SCREEN
   if (!currentUser) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 flex flex-col items-center justify-center p-4">
@@ -1259,227 +1579,424 @@ export default function App() {
           </div>
 
           <div className="p-6">
-            <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-xl mb-6 text-xs font-semibold">
+            {/* Top Switcher: Sign In vs Sign Up */}
+            <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-xl mb-5 text-xs font-extrabold">
               <button
                 type="button"
-                onClick={() => setAuthMode('login')}
+                onClick={() => setAuthScreen('signin')}
                 className={`py-2.5 rounded-lg transition ${
-                  authMode === 'login'
+                  authScreen === 'signin'
                     ? 'bg-white text-blue-700 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Pupil Sign In
+                Sign In
               </button>
               <button
                 type="button"
-                onClick={() => setAuthMode('register')}
+                onClick={() => setAuthScreen('signup')}
                 className={`py-2.5 rounded-lg transition ${
-                  authMode === 'register'
+                  authScreen === 'signup'
                     ? 'bg-white text-blue-700 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                New Pupil
-              </button>
-              <button
-                type="button"
-                onClick={() => setAuthMode('instructor')}
-                className={`py-2.5 rounded-lg transition ${
-                  authMode === 'instructor'
-                    ? 'bg-white text-blue-700 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Instructor
+                Sign Up
               </button>
             </div>
 
-            {authMode === 'login' && (
-              <form onSubmit={handlePupilLogin} className="space-y-4">
+            {authScreen === 'signin' ? (
+              <div className="space-y-4">
+                {/* Sign-In Method Selector: Password | PIN | Biometrics */}
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    Email Address
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1.5">
+                    Choose Sign-In Method (Pupils & Instructors)
                   </label>
-                  <input
-                    type="email"
-                    required
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="you@example.com"
-                    className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    Password
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      placeholder="Enter your password"
-                      className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm focus:ring-2 focus:ring-blue-500 outline-none pr-10"
-                    />
+                  <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl text-xs font-bold">
                     <button
                       type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3 top-3 text-slate-400 hover:text-slate-600"
+                      onClick={() => setSignInMethod('password')}
+                      className={`py-2 px-2 rounded-lg flex items-center justify-center gap-1.5 transition ${
+                        signInMethod === 'password'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
                     >
-                      {showPassword ? (
-                        <EyeOff className="w-5 h-5" />
-                      ) : (
-                        <Eye className="w-5 h-5" />
-                      )}
+                      <Lock className="w-3.5 h-3.5" />
+                      Password
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSignInMethod('pin')}
+                      className={`py-2 px-2 rounded-lg flex items-center justify-center gap-1.5 transition ${
+                        signInMethod === 'pin'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      PIN
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSignInMethod('biometrics')}
+                      className={`py-2 px-2 rounded-lg flex items-center justify-center gap-1.5 transition ${
+                        signInMethod === 'biometrics'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Fingerprint className="w-3.5 h-3.5" />
+                      Biometrics
                     </button>
                   </div>
                 </div>
-                <button
-                  type="submit"
-                  className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition"
-                >
-                  Sign In to Pupil Portal
-                </button>
-              </form>
-            )}
 
-            {authMode === 'register' && (
-              <form onSubmit={handlePupilRegister} className="space-y-3.5">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    Full Name *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={regName}
-                    onChange={(e) => setRegName(e.target.value)}
-                    placeholder="e.g. Alex Taylor"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                  />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      Email *
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      value={regEmail}
-                      onChange={(e) => setRegEmail(e.target.value)}
-                      placeholder="alex@email.com"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      Mobile Number *
-                    </label>
-                    <input
-                      type="tel"
-                      required
-                      value={regPhone}
-                      onChange={(e) => setRegPhone(e.target.value)}
-                      placeholder="07700 900000"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                    />
-                  </div>
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="col-span-2">
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      Pick-Up Street Address
-                    </label>
-                    <input
-                      type="text"
-                      value={regAddress}
-                      onChange={(e) => setRegAddress(e.target.value)}
-                      placeholder="12 South Street"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      Postcode *
-                    </label>
-                    <select
-                      value={regPostcode}
-                      onChange={(e) => setRegPostcode(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
+                {signInMethod === 'biometrics' ? (
+                  <div className="space-y-4 pt-1">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                        Email Address (Optional)
+                      </label>
+                      <input
+                        type="email"
+                        value={signInEmail}
+                        onChange={(e) => setSignInEmail(e.target.value)}
+                        placeholder="you@example.com"
+                        className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={biometricBusy}
+                      onClick={handleBiometricSignIn}
+                      className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition flex items-center justify-center gap-2"
                     >
-                      {COVERED_POSTCODES.map((pc) => (
-                        <option key={pc} value={pc}>
-                          {pc}
-                        </option>
-                      ))}
-                    </select>
+                      <Fingerprint className="w-5 h-5" />
+                      {biometricBusy
+                        ? 'Verifying Biometrics...'
+                        : 'Sign In with Face ID / Touch ID'}
+                    </button>
+                    <p className="text-[11px] text-slate-500 text-center">
+                      First time using biometrics? Sign in with your Password or
+                      PIN once, then enable Biometrics in your settings.
+                    </p>
                   </div>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      Gearbox
-                    </label>
-                    <select
-                      value={regTransmission}
-                      onChange={(e) => setRegTransmission(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                    >
-                      <option value="Manual">Manual</option>
-                      <option value="Automatic">Automatic</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      Create Password *
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      value={regPassword}
-                      onChange={(e) => setRegPassword(e.target.value)}
-                      placeholder="Min 6 characters"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                    />
-                  </div>
-                </div>
-                <button
-                  type="submit"
-                  className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition mt-2"
-                >
-                  Create Account & Start Setup →
-                </button>
-              </form>
-            )}
+                ) : (
+                  <form onSubmit={handleUnifiedSignIn} className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                        Email Address{' '}
+                        {signInMethod === 'pin' ? '(Optional if PIN is unique)' : '*'}
+                      </label>
+                      <input
+                        type="email"
+                        required={signInMethod === 'password'}
+                        value={signInEmail}
+                        onChange={(e) => setSignInEmail(e.target.value)}
+                        placeholder="you@example.com"
+                        className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                      />
+                    </div>
 
-            {authMode === 'instructor' && (
-              <form onSubmit={handleInstructorLogin} className="space-y-4">
-                <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-800">
-                  Instructor Admin Access ({INSTRUCTOR_EMAIL})
+                    {signInMethod === 'password' ? (
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Password *
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            value={signInPassword}
+                            onChange={(e) => setSignInPassword(e.target.value)}
+                            placeholder="Enter your password"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm focus:ring-2 focus:ring-blue-500 outline-none pr-10"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword(!showPassword)}
+                            className="absolute right-3 top-3 text-slate-400 hover:text-slate-600"
+                          >
+                            {showPassword ? (
+                              <EyeOff className="w-5 h-5" />
+                            ) : (
+                              <Eye className="w-5 h-5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          4-Digit PIN *
+                        </label>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={4}
+                          required
+                          value={signInPin}
+                          onChange={(e) =>
+                            setSignInPin(
+                              e.target.value.replace(/\D/g, '').slice(0, 4)
+                            )
+                          }
+                          placeholder="••••"
+                          className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-center font-mono text-xl tracking-[0.5em]"
+                        />
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition"
+                    >
+                      {signInMethod === 'password'
+                        ? 'Sign In with Password'
+                        : 'Sign In with PIN'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            ) : (
+              /* SIGN UP TAB (Pupil or Instructor) */
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl text-xs font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setSignUpRole('pupil')}
+                    className={`py-2 rounded-lg transition ${
+                      signUpRole === 'pupil'
+                        ? 'bg-white text-blue-700 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    I&apos;m a Pupil
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSignUpRole('instructor')}
+                    className={`py-2 rounded-lg transition ${
+                      signUpRole === 'instructor'
+                        ? 'bg-white text-blue-700 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    I&apos;m an Instructor
+                  </button>
                 </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    Instructor Passcode
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    value={instructorPasscodeInput}
-                    onChange={(e) => setInstructorPasscodeInput(e.target.value)}
-                    placeholder="Enter instructor passcode"
-                    className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="w-full py-3.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl shadow-md transition"
-                >
-                  Open Instructor Dashboard
-                </button>
-              </form>
+
+                {signUpRole === 'pupil' ? (
+                  <form onSubmit={handlePupilRegister} className="space-y-3.5">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                        Full Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={regName}
+                        onChange={(e) => setRegName(e.target.value)}
+                        placeholder="e.g. Alex Taylor"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Email *
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          value={regEmail}
+                          onChange={(e) => setRegEmail(e.target.value)}
+                          placeholder="alex@email.com"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Mobile Number *
+                        </label>
+                        <input
+                          type="tel"
+                          required
+                          value={regPhone}
+                          onChange={(e) => setRegPhone(e.target.value)}
+                          placeholder="07700 900000"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="col-span-2">
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Pick-Up Street Address
+                        </label>
+                        <input
+                          type="text"
+                          value={regAddress}
+                          onChange={(e) => setRegAddress(e.target.value)}
+                          placeholder="12 South Street"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Postcode *
+                        </label>
+                        <select
+                          value={regPostcode}
+                          onChange={(e) => setRegPostcode(e.target.value)}
+                          className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
+                        >
+                          {COVERED_POSTCODES.map((pc) => (
+                            <option key={pc} value={pc}>
+                              {pc}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Gearbox
+                        </label>
+                        <select
+                          value={regTransmission}
+                          onChange={(e) => setRegTransmission(e.target.value)}
+                          className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                        >
+                          <option value="Manual">Manual</option>
+                          <option value="Automatic">Automatic</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Password *
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          value={regPassword}
+                          onChange={(e) => setRegPassword(e.target.value)}
+                          placeholder="Password"
+                          className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          4-Digit PIN
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={4}
+                          value={regPin}
+                          onChange={(e) =>
+                            setRegPin(
+                              e.target.value.replace(/\D/g, '').slice(0, 4)
+                            )
+                          }
+                          placeholder="e.g. 1234"
+                          className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition mt-1"
+                    >
+                      Create Pupil Account →
+                    </button>
+                  </form>
+                ) : (
+                  <form onSubmit={handleInstructorSignUp} className="space-y-3.5">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                        Instructor Full Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={instRegName}
+                        onChange={(e) => setInstRegName(e.target.value)}
+                        placeholder="e.g. John Smith"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Email Address *
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          value={instRegEmail}
+                          onChange={(e) => setInstRegEmail(e.target.value)}
+                          placeholder="you@example.com"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          ADI / PDI Badge No.
+                        </label>
+                        <input
+                          type="text"
+                          value={instRegAdiNumber}
+                          onChange={(e) => setInstRegAdiNumber(e.target.value)}
+                          placeholder="e.g. 123456"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          Create Password *
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          value={instRegPassword}
+                          onChange={(e) => setInstRegPassword(e.target.value)}
+                          placeholder="Password"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                          4-Digit PIN
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={4}
+                          value={instRegPin}
+                          onChange={(e) =>
+                            setInstRegPin(
+                              e.target.value.replace(/\D/g, '').slice(0, 4)
+                            )
+                          }
+                          placeholder="e.g. 2026"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      className="w-full py-3.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl shadow-md transition mt-1"
+                    >
+                      Create Instructor Account →
+                    </button>
+                  </form>
+                )}
+              </div>
             )}
           </div>
         </div>
@@ -1487,123 +2004,94 @@ export default function App() {
     );
   }
 
-  // 3-STEP PUPIL ONBOARDING WIZARD (Runs if pupil has not completed onboarding/T&Cs)
+  // 3-STEP PUPIL ONBOARDING WIZARD (Runs on initial pupil sign up)
   if (
     currentUser.role === 'pupil' &&
     (!currentUser.onboardingCompleted || !currentUser.termsAccepted)
   ) {
     return (
-      <div className="min-h-screen bg-slate-100 flex flex-col items-center justify-center p-4">
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
         {toast && <ToastBanner toast={toast} onClose={() => setToast(null)} />}
 
-        <div className="w-full max-w-2xl bg-white rounded-3xl shadow-xl border border-slate-200 overflow-hidden">
+        <div className="w-full max-w-xl bg-white rounded-3xl shadow-xl border border-slate-200 overflow-hidden">
           <div className="bg-gradient-to-r from-blue-600 to-indigo-700 p-6 text-white">
             <div className="flex items-center justify-between">
-              <div>
-                <p className="text-xs uppercase tracking-wider text-blue-200 font-bold">
-                  Welcome, {currentUser.name}
-                </p>
-                <h2 className="text-xl font-extrabold mt-0.5">
-                  New Pupil Setup — Step {onboardingStep} of 3
-                </h2>
-              </div>
+              <span className="text-xs font-extrabold uppercase tracking-wider bg-white/20 px-3 py-1 rounded-full">
+                Step {onboardingStep} of 3
+              </span>
               <button
                 type="button"
                 onClick={handleLogout}
-                className="text-xs bg-white/15 hover:bg-white/25 px-3 py-1.5 rounded-lg font-semibold"
+                className="text-xs text-blue-100 hover:text-white underline"
               >
                 Sign Out
               </button>
             </div>
-
-            {/* Step Progress Bar */}
-            <div className="grid grid-cols-3 gap-2 mt-4">
-              {[
-                { num: 1, label: '1. Driving Licence' },
-                { num: 2, label: '2. DVSA Check Code' },
-                { num: 3, label: '3. Terms & Conditions' },
-              ].map((s) => (
-                <div
-                  key={s.num}
-                  className={`py-2 px-3 rounded-xl text-xs font-bold text-center transition ${
-                    onboardingStep === s.num
-                      ? 'bg-white text-blue-700 shadow'
-                      : onboardingStep > s.num
-                      ? 'bg-emerald-500 text-white'
-                      : 'bg-blue-800/50 text-blue-200'
-                  }`}
-                >
-                  {s.label}
-                </div>
-              ))}
-            </div>
+            <h1 className="text-xl sm:text-2xl font-extrabold mt-3">
+              Welcome, {currentUser.name}!
+            </h1>
+            <p className="text-xs sm:text-sm text-blue-100 mt-1">
+              Let&apos;s finish setting up your pupil profile before booking your
+              first driving lesson.
+            </p>
           </div>
 
-          <div className="p-6 sm:p-8">
+          <div className="p-6 space-y-5">
             {onboardingStep === 1 && (
-              <div className="space-y-5">
+              <div className="space-y-4">
+                <h2 className="text-base font-extrabold text-slate-900">
+                  1. UK Driving Licence & Eyesight Check
+                </h2>
                 <div>
-                  <h3 className="text-lg font-bold text-slate-900">
-                    UK Provisional / Full Driving Licence Details
-                  </h3>
-                  <p className="text-sm text-slate-600 mt-1">
-                    Enter your photocard details now so your instructor can verify your entitlement before your first lesson. (If you are still waiting for your card in the post, you can skip this step and add it later.)
-                  </p>
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                    16-Character Driver Number
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={16}
+                    value={obLicenceNumber}
+                    onChange={(e) =>
+                      setObLicenceNumber(e.target.value.toUpperCase())
+                    }
+                    placeholder="E.G. SMITH901015S99AB"
+                    className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm uppercase"
+                  />
                 </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      16-Character Driver Number
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={16}
-                      value={obLicenceNumber}
-                      onChange={(e) =>
-                        setObLicenceNumber(e.target.value.toUpperCase())
-                      }
-                      placeholder="E.G. SMITH901015S99AB"
-                      className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm uppercase"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      Photocard Expiry Date
-                    </label>
-                    <input
-                      type="date"
-                      value={obLicenceExpiry}
-                      onChange={(e) => setObLicenceExpiry(e.target.value)}
-                      className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                    />
-                  </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                    Photocard Expiry Date
+                  </label>
+                  <input
+                    type="date"
+                    value={obLicenceExpiry}
+                    onChange={(e) => setObLicenceExpiry(e.target.value)}
+                    className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                  />
                 </div>
-
-                <label className="flex items-center gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
+                <label className="flex items-center gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={obWearsGlasses}
                     onChange={(e) => setObWearsGlasses(e.target.checked)}
                     className="w-5 h-5 rounded"
                   />
-                  <span className="text-sm font-semibold text-slate-800">
-                    I wear glasses or contact lenses for driving (20m eyesight requirement)
+                  <span className="text-xs sm:text-sm font-bold text-slate-800">
+                    I wear glasses or contact lenses to read a number plate at 20m
                   </span>
                 </label>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
+                <div className="flex items-center justify-between pt-2">
                   <button
                     type="button"
                     onClick={() => setOnboardingStep(2)}
-                    className="text-sm text-slate-500 hover:text-slate-800 font-semibold underline"
+                    className="text-xs font-bold text-slate-500 hover:underline"
                   >
                     I&apos;ll add my licence later →
                   </button>
                   <button
                     type="button"
                     onClick={() => setOnboardingStep(2)}
-                    className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition"
+                    className="px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm"
                   >
                     Next: DVSA Check Code →
                   </button>
@@ -1612,21 +2100,21 @@ export default function App() {
             )}
 
             {onboardingStep === 2 && (
-              <div className="space-y-5">
-                <div>
-                  <h3 className="text-lg font-bold text-slate-900">
-                    Generate Your DVSA Licence Check Code
-                  </h3>
-                  <p className="text-sm text-slate-600 mt-1">
-                    DVSA rules require instructors to verify your licence status. Tap the official GOV.UK link below to generate an 8-character share code, then paste it here.
-                  </p>
-                </div>
+              <div className="space-y-4">
+                <h2 className="text-base font-extrabold text-slate-900">
+                  2. Generate Your DVSA Licence Check Code
+                </h2>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Before your first lesson, your instructor needs an 8-character
+                  DVSA check code to verify your provisional entitlement. Tap
+                  below to generate it on GOV.UK, then paste it here.
+                </p>
 
                 <a
                   href="https://www.gov.uk/view-driving-licence"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow transition"
+                  className="inline-flex items-center gap-2 px-4 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
                 >
                   <ExternalLink className="w-4 h-4" />
                   Open GOV.UK View Driving Licence
@@ -1634,93 +2122,73 @@ export default function App() {
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    8-Character DVSA Check Code
+                    8-Character DVSA Check Code (Optional now)
                   </label>
                   <input
                     type="text"
                     maxLength={10}
                     value={obCheckCode}
-                    onChange={(e) => setObCheckCode(e.target.value.toUpperCase())}
-                    placeholder="e.g. aB3dE5gH"
-                    className="w-full max-w-xs px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-base"
+                    onChange={(e) =>
+                      setObCheckCode(e.target.value.toUpperCase())
+                    }
+                    placeholder="e.g. A1B2C3D4"
+                    className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm uppercase"
                   />
-                  <p className="text-xs text-slate-500 mt-1">
-                    We will automatically send this code to your instructor&apos;s inbox when you complete setup.
-                  </p>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
+                <div className="flex items-center justify-between pt-2">
                   <button
                     type="button"
                     onClick={() => setOnboardingStep(1)}
-                    className="px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-semibold text-sm hover:bg-slate-50"
+                    className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-700"
                   >
                     ← Back
                   </button>
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setOnboardingStep(3)}
-                      className="text-sm text-slate-500 hover:text-slate-800 font-semibold underline"
-                    >
-                      Skip for now
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOnboardingStep(3)}
-                      className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition"
-                    >
-                      Next: Terms & Conditions →
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOnboardingStep(3)}
+                    className="px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm"
+                  >
+                    Next: Terms & Conditions →
+                  </button>
                 </div>
               </div>
             )}
 
             {onboardingStep === 3 && (
-              <div className="space-y-5">
-                <div>
-                  <h3 className="text-lg font-bold text-slate-900">
-                    Terms & Conditions Agreement
-                  </h3>
-                  <p className="text-sm text-slate-600 mt-1">
-                    Please review our lesson booking, payment, and 48-hour cancellation policy before booking your first lesson.
-                  </p>
-                </div>
-
-                <div className="max-h-60 overflow-y-auto p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-700 whitespace-pre-line leading-relaxed">
+              <div className="space-y-4">
+                <h2 className="text-base font-extrabold text-slate-900">
+                  3. Terms & Conditions Agreement
+                </h2>
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 whitespace-pre-line leading-relaxed max-h-56 overflow-y-auto">
                   {schoolSettings.termsText || DEFAULT_TERMS_TEXT}
                 </div>
 
-                <label className="flex items-start gap-3 p-4 rounded-xl border-2 border-blue-200 bg-blue-50/70 cursor-pointer">
+                <label className="flex items-start gap-3 p-3.5 rounded-xl bg-blue-50 border border-blue-200 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={obAgreedTerms}
                     onChange={(e) => setObAgreedTerms(e.target.checked)}
-                    className="w-5 h-5 mt-0.5 rounded"
+                    className="w-5 h-5 rounded mt-0.5"
                   />
-                  <span className="text-sm font-bold text-slate-900">
-                    I have read and agree to the Learn To Pass With Us Terms & Conditions (including the 48-hour late cancellation & cash/online payment policy).
+                  <span className="text-xs sm:text-sm font-bold text-slate-900">
+                    I have read and agree to the Learn To Pass With Us Terms &
+                    Conditions (including the 48-hour cancellation policy).
                   </span>
                 </label>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
+                <div className="flex items-center justify-between pt-2">
                   <button
                     type="button"
                     onClick={() => setOnboardingStep(2)}
-                    className="px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-semibold text-sm hover:bg-slate-50"
+                    className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-700"
                   >
                     ← Back
                   </button>
                   <button
                     type="button"
                     onClick={handleCompleteOnboarding}
-                    disabled={!obAgreedTerms}
-                    className={`px-6 py-3.5 rounded-xl font-bold text-white shadow transition ${
-                      obAgreedTerms
-                        ? 'bg-emerald-600 hover:bg-emerald-700'
-                        : 'bg-slate-300 cursor-not-allowed'
-                    }`}
+                    className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow"
                   >
                     Complete Setup & Book Lessons →
                   </button>
@@ -1753,7 +2221,7 @@ export default function App() {
               </h1>
               <p className="text-xs text-slate-500">
                 {currentUser.role === 'instructor'
-                  ? 'Instructor Management Portal'
+                  ? `Instructor Portal • ${currentUser.name}`
                   : `Pupil Portal • ${currentUser.name}`}
               </p>
             </div>
@@ -1794,7 +2262,7 @@ export default function App() {
               <NavTabButton
                 active={instructorTab === 'messages'}
                 onClick={() => setInstructorTab('messages')}
-                icon={<MessageSquare className="w-4 h-4" />}
+                icon={<ChevronRight className="w-4 h-4" />}
                 label="Messages"
                 badge={unreadMessagesCount}
               />
@@ -1828,7 +2296,7 @@ export default function App() {
               <NavTabButton
                 active={pupilTab === 'messages'}
                 onClick={() => setPupilTab('messages')}
-                icon={<MessageSquare className="w-4 h-4" />}
+                icon={<ChevronRight className="w-4 h-4" />}
                 label="Messages"
                 badge={unreadMessagesCount}
               />
@@ -1887,6 +2355,7 @@ export default function App() {
             )}
             {instructorTab === 'settings' && (
               <InstructorSettingsView
+                currentUser={currentUser}
                 schoolSettings={schoolSettings}
                 rotaEvents={rotaEvents}
                 unavailability={unavailability}
@@ -1961,7 +2430,6 @@ function SyllabusFlowchartView({
     'Independent',
   ];
 
-  // Backward-compatible mapping for any older saved topic keys
   const legacyKeyMap = {
     move_off: ['moving_off'],
     changing_gear: ['gears'],
@@ -1989,9 +2457,11 @@ function SyllabusFlowchartView({
     });
   };
 
-  // Overall syllabus completion %
   const allItems = DVSA_SYLLABUS_TOPICS.flatMap((g) => g.items);
-  const totalPoints = allItems.reduce((sum, item) => sum + getTopicLevel(item.id), 0);
+  const totalPoints = allItems.reduce(
+    (sum, item) => sum + getTopicLevel(item.id),
+    0
+  );
   const overallPct =
     allItems.length > 0
       ? Math.round((totalPoints / (allItems.length * 5)) * 100)
@@ -1999,7 +2469,6 @@ function SyllabusFlowchartView({
 
   return (
     <div className="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-6">
-      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-extrabold text-slate-900">
@@ -2020,7 +2489,6 @@ function SyllabusFlowchartView({
         </div>
       </div>
 
-      {/* Category Sections */}
       <div className="space-y-7">
         {DVSA_SYLLABUS_TOPICS.map((group) => {
           const groupPoints = group.items.reduce(
@@ -2034,7 +2502,6 @@ function SyllabusFlowchartView({
 
           return (
             <div key={group.category} className="space-y-4">
-              {/* Rounded Pill Category Header with % and Circular Ring */}
               <div className="flex items-center justify-between px-4 py-2.5 rounded-full bg-slate-100 border border-slate-200/80">
                 <h3 className="font-extrabold text-sm sm:text-base text-slate-900 pl-1">
                   {group.category}
@@ -2047,7 +2514,6 @@ function SyllabusFlowchartView({
                 </div>
               </div>
 
-              {/* Individual Topic Rows with Connected 5-Dot Slider Track */}
               <div className="space-y-4 px-1 sm:px-2">
                 {group.items.map((item) => {
                   const lvl = getTopicLevel(item.id);
@@ -2069,12 +2535,9 @@ function SyllabusFlowchartView({
                         </p>
                       </div>
 
-                      {/* 5-Dot Connected Horizontal Track */}
                       <div className="relative flex items-center justify-between py-1.5 select-none">
-                        {/* Background Grey Line */}
                         <div className="absolute left-2 right-2 h-1.5 bg-slate-200 rounded-full" />
 
-                        {/* Active Coloured Line */}
                         {lvl >= 1 && (
                           <div
                             className={`absolute left-2 h-1.5 rounded-full transition-all duration-200 ${trackFillClass}`}
@@ -2084,7 +2547,6 @@ function SyllabusFlowchartView({
                           />
                         )}
 
-                        {/* 5 Interactive Dots */}
                         {[1, 2, 3, 4, 5].map((dot) => {
                           const isActive = lvl >= dot;
                           const isCurrentTip = lvl === dot && !isComplete;
@@ -2175,7 +2637,11 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
   const [draft, setDraft] = useState('');
 
   useEffect(() => {
-    if (currentUser.role === 'instructor' && !selectedPupilId && pupils.length > 0) {
+    if (
+      currentUser.role === 'instructor' &&
+      !selectedPupilId &&
+      pupils.length > 0
+    ) {
       setSelectedPupilId(pupils[0].id);
     }
   }, [currentUser.role, pupils, selectedPupilId]);
@@ -2191,8 +2657,8 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
     [messages, activePupilId]
   );
 
-  // Mark messages as read
   useEffect(() => {
+    if (!db || isPreviewDemoMode) return;
     threadMessages.forEach((m) => {
       if (
         currentUser.role === 'instructor' &&
@@ -2216,7 +2682,7 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
 
   const handleSend = async (e) => {
     e.preventDefault();
-    if (!draft.trim() || !activePupilId) return;
+    if (!draft.trim() || !activePupilId || !db) return;
     const targetPupil = pupils.find((p) => p.id === activePupilId);
     await addDoc(collection(db, 'messages'), {
       pupilId: activePupilId,
@@ -2318,7 +2784,7 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
 }
 
 // ============================================================================
-// PUPIL VIEW 4: MY UK DRIVING LICENCE, SAVED LOCATIONS & TERMS
+// PUPIL VIEW 4: MY UK DRIVING LICENCE, QUICK LOGIN (PIN/BIOMETRICS), LOCATIONS
 // ============================================================================
 function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) {
   const [licenceNumber, setLicenceNumber] = useState(
@@ -2333,6 +2799,7 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
   const [wearsGlasses, setWearsGlasses] = useState(
     Boolean(currentUser.wearsGlasses)
   );
+  const [quickPin, setQuickPin] = useState(currentUser.pin || '');
 
   // Alternative Pick-Up / Drop-Off Locations
   const [locLabel, setLocLabel] = useState('');
@@ -2342,14 +2809,16 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
   const handleSaveLicence = async (sendToInstructor = false) => {
     const cleanNum = licenceNumber.trim().toUpperCase();
     const cleanCode = dvlaCheckCode.trim().toUpperCase();
-    await updateDoc(doc(db, 'pupils', currentUser.id), {
-      licenceNumber: cleanNum,
-      licenceExpiry,
-      dvlaCheckCode: cleanCode,
-      wearsGlasses,
-    });
+    if (db && !isPreviewDemoMode) {
+      await updateDoc(doc(db, 'pupils', currentUser.id), {
+        licenceNumber: cleanNum,
+        licenceExpiry,
+        dvlaCheckCode: cleanCode,
+        wearsGlasses,
+      });
+    }
 
-    if (sendToInstructor && cleanCode) {
+    if (sendToInstructor && cleanCode && db && !isPreviewDemoMode) {
       await addDoc(collection(db, 'messages'), {
         pupilId: currentUser.id,
         pupilName: currentUser.name,
@@ -2367,9 +2836,36 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
     }
   };
 
+  const handleSaveSecurity = async () => {
+    if (quickPin && !/^\d{4}$/.test(quickPin.trim())) {
+      showToast('PIN must be 4 digits.', 'error');
+      return;
+    }
+    if (db && !isPreviewDemoMode) {
+      await updateDoc(doc(db, 'pupils', currentUser.id), {
+        pin: quickPin.trim(),
+      });
+    }
+    showToast('4-digit quick-login PIN updated.');
+  };
+
+  const handleEnableBiometrics = async () => {
+    try {
+      const credId = await enrollDeviceBiometric(currentUser);
+      if (db && !isPreviewDemoMode) {
+        await updateDoc(doc(db, 'pupils', currentUser.id), {
+          biometricCredentialId: credId,
+        });
+      }
+      showToast('Biometrics (Face ID / Touch ID) enabled for quick sign-in!');
+    } catch (err) {
+      showToast(err?.message || 'Could not enable biometrics.', 'error');
+    }
+  };
+
   const handleAddLocation = async (e) => {
     e.preventDefault();
-    if (!locLabel.trim() || !locAddress.trim()) return;
+    if (!locLabel.trim() || !locAddress.trim() || !db) return;
     const updated = [
       ...(currentUser.savedLocations || []),
       {
@@ -2387,6 +2883,7 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
   };
 
   const handleRemoveLocation = async (idx) => {
+    if (!db) return;
     const updated = (currentUser.savedLocations || []).filter(
       (_, i) => i !== idx
     );
@@ -2398,6 +2895,54 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
 
   return (
     <div className="space-y-6">
+      {/* Quick Sign-In Security (PIN & Biometrics) */}
+      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <div>
+          <h2 className="text-lg font-extrabold text-slate-900">
+            Quick Sign-In Security (4-Digit PIN & Biometrics)
+          </h2>
+          <p className="text-xs text-slate-500">
+            Set a 4-digit PIN or register Face ID / Touch ID on this device for one-tap sign-in.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              4-Digit Quick PIN
+            </label>
+            <input
+              type="text"
+              inputMode="numeric"
+              maxLength={4}
+              value={quickPin}
+              onChange={(e) =>
+                setQuickPin(e.target.value.replace(/\D/g, '').slice(0, 4))
+              }
+              placeholder="e.g. 1234"
+              className="w-32 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveSecurity}
+            className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs"
+          >
+            Save PIN
+          </button>
+          <button
+            type="button"
+            onClick={handleEnableBiometrics}
+            className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs inline-flex items-center gap-1.5"
+          >
+            <Fingerprint className="w-4 h-4" />
+            {currentUser.biometricCredentialId
+              ? 'Re-register Biometrics'
+              : 'Enable Biometrics / Face ID'}
+          </button>
+        </div>
+      </div>
+
       {/* UK Driving Licence & DVLA Check Code Card */}
       <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2587,6 +3132,1606 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
         <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 whitespace-pre-line leading-relaxed max-h-60 overflow-y-auto">
           {schoolSettings.termsText || DEFAULT_TERMS_TEXT}
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// SHARED UI HELPERS (NAV TAB & TOAST BANNER)
+// ============================================================================
+function NavTabButton({ active, onClick, icon, label, badge = 0 }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`relative inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition ${
+        active
+          ? 'bg-blue-600 text-white shadow-sm'
+          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+      }`}
+    >
+      {icon}
+      <span>{label}</span>
+      {badge > 0 && (
+        <span
+          className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-extrabold ${
+            active ? 'bg-white text-blue-700' : 'bg-red-600 text-white'
+          }`}
+        >
+          {badge}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function ToastBanner({ toast, onClose }) {
+  if (!toast) return null;
+  const isError = toast.type === 'error';
+  const isInfo = toast.type === 'info';
+  return (
+    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-lg">
+      <div
+        className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-2xl shadow-xl text-white text-xs sm:text-sm font-bold ${
+          isError
+            ? 'bg-red-600'
+            : isInfo
+            ? 'bg-slate-800'
+            : 'bg-emerald-600'
+        }`}
+      >
+        <div className="flex items-center gap-2.5">
+          {isError ? (
+            <AlertCircle className="w-5 h-5 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-5 h-5 shrink-0" />
+          )}
+          <span>{toast.text}</span>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1 rounded-lg hover:bg-white/20 shrink-0"
+          aria-label="Dismiss notification"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// INSTRUCTOR VIEW 1: HOME DASHBOARD
+// ============================================================================
+function InstructorHomeView({
+  pupils,
+  lessons,
+  rotaEvents,
+  schoolSettings,
+  showToast,
+  onCancelLesson,
+}) {
+  const todayStr = toLocalDateStr(new Date());
+
+  const upcomingLessons = useMemo(
+    () =>
+      lessons
+        .filter((l) => l.status !== 'cancelled' && l.date >= todayStr)
+        .sort((a, b) =>
+          `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`)
+        ),
+    [lessons, todayStr]
+  );
+
+  const unpaidLessons = useMemo(
+    () =>
+      lessons.filter(
+        (l) =>
+          !l.paid &&
+          (l.status !== 'cancelled' || l.lateCancellationFeeOwed) &&
+          Number(l.price || 0) > 0
+      ),
+    [lessons]
+  );
+
+  const handleMarkLessonPaid = async (lesson) => {
+    if (!db) return;
+    await updateDoc(doc(db, 'lessons', lesson.id), {
+      paid: true,
+      lateCancellationFeeOwed: false,
+      paymentMethod: lesson.paymentMethod || 'cash',
+      paymentStatus: lesson.lateCancellation
+        ? 'Paid (Late Cancellation Settled)'
+        : 'Paid (Cash)',
+    });
+    showToast(`Marked ${lesson.pupilName}'s lesson as Paid.`);
+  };
+
+  const handleWaiveLateFee = async (lesson) => {
+    if (!db) return;
+    await updateDoc(doc(db, 'lessons', lesson.id), {
+      paid: true,
+      lateCancellationFeeOwed: false,
+      price: 0,
+      paymentStatus: 'Late Cancellation Fee Waived',
+    });
+    showToast(`Waived late cancellation fee for ${lesson.pupilName}.`);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+          <p className="text-xs font-bold uppercase text-slate-500">
+            Active Pupils
+          </p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1">
+            {pupils.length}
+          </p>
+        </div>
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+          <p className="text-xs font-bold uppercase text-slate-500">
+            Upcoming Lessons
+          </p>
+          <p className="text-2xl font-extrabold text-blue-600 mt-1">
+            {upcomingLessons.length}
+          </p>
+        </div>
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+          <p className="text-xs font-bold uppercase text-slate-500">
+            Synced Rota Shifts
+          </p>
+          <p className="text-2xl font-extrabold text-indigo-600 mt-1">
+            {rotaEvents.length}
+          </p>
+        </div>
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+          <p className="text-xs font-bold uppercase text-slate-500">
+            Unpaid / Late Fees
+          </p>
+          <p className="text-2xl font-extrabold text-amber-600 mt-1">
+            £
+            {unpaidLessons
+              .reduce((sum, l) => sum + Number(l.price || 0), 0)
+              .toFixed(2)}
+          </p>
+        </div>
+      </div>
+
+      <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-extrabold text-slate-900">
+            Upcoming Driving Lessons
+          </h2>
+          <span className="text-xs font-semibold text-slate-500">
+            Rate: £{schoolSettings.hourlyRate || 38}/hr
+          </span>
+        </div>
+
+        {upcomingLessons.length === 0 ? (
+          <p className="text-sm text-slate-500 py-6 text-center">
+            No upcoming lessons booked yet.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {upcomingLessons.slice(0, 12).map((l) => (
+              <div
+                key={l.id}
+                className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-extrabold text-sm text-slate-900">
+                      {l.pupilName}
+                    </span>
+                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700">
+                      {formatReadableDate(l.date)} • {l.startTime}–{l.endTime}
+                    </span>
+                    <span
+                      className={`text-xs font-bold px-2.5 py-0.5 rounded-full ${
+                        l.paid
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {l.paid
+                        ? l.paymentStatus || 'Paid'
+                        : `Cash Due: £${Number(l.price || 0).toFixed(2)}`}
+                    </span>
+                  </div>
+                  {l.pickupAddress && (
+                    <p className="text-xs text-slate-500 flex items-center gap-1">
+                      <MapPin className="w-3.5 h-3.5 text-slate-400" />
+                      {l.pickupAddress}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {!l.paid && (
+                    <button
+                      type="button"
+                      onClick={() => handleMarkLessonPaid(l)}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                    >
+                      Mark Paid
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onCancelLesson(l)}
+                    className="px-3 py-1.5 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {unpaidLessons.length > 0 && (
+        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-amber-200 shadow-sm space-y-4">
+          <h2 className="text-lg font-extrabold text-slate-900">
+            Unpaid Cash Lessons & 48hr Late Cancellation Balances
+          </h2>
+          <div className="divide-y divide-slate-100">
+            {unpaidLessons.map((l) => (
+              <div
+                key={l.id}
+                className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div>
+                  <p className="text-sm font-bold text-slate-900">
+                    {l.pupilName} — £{Number(l.price || 0).toFixed(2)}
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    {formatReadableDate(l.date)} at {l.startTime} •{' '}
+                    {l.paymentStatus || 'Cash Due'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleMarkLessonPaid(l)}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                  >
+                    Mark Paid
+                  </button>
+                  {l.lateCancellationFeeOwed && (
+                    <button
+                      type="button"
+                      onClick={() => handleWaiveLateFee(l)}
+                      className="px-3 py-1.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-bold"
+                    >
+                      Waive Fee
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// INSTRUCTOR VIEW 2: DIARY & UNAVAILABILITY MANAGER
+// ============================================================================
+function GoogleStyleDiaryView({
+  lessons,
+  rotaEvents,
+  unavailability,
+  pupils,
+  schoolSettings,
+  showToast,
+  onCancelLesson,
+}) {
+  const [selectedDate, setSelectedDate] = useState(toLocalDateStr(new Date()));
+  const [blockReason, setBlockReason] = useState('');
+  const [blockAllDay, setBlockAllDay] = useState(false);
+  const [blockStart, setBlockStart] = useState('10:00');
+  const [blockEnd, setBlockEnd] = useState('12:00');
+
+  const [manualPupilId, setManualPupilId] = useState(pupils[0]?.id || '');
+  const [manualTime, setManualTime] = useState('09:00');
+  const [manualDuration, setManualDuration] = useState(60);
+
+  useEffect(() => {
+    if (!manualPupilId && pupils.length > 0) {
+      setManualPupilId(pupils[0].id);
+    }
+  }, [pupils, manualPupilId]);
+
+  const dayLessons = lessons
+    .filter((l) => l.date === selectedDate && l.status !== 'cancelled')
+    .sort((a, b) => a.startTime.localeCompare(b.startTime));
+
+  const dayShifts = rotaEvents.filter((r) => r.date === selectedDate);
+  const dayBlocks = unavailability.filter((u) => u.date === selectedDate);
+
+  const handleAddBlock = async (e) => {
+    e.preventDefault();
+    if (!db) return;
+    await addDoc(collection(db, 'unavailability'), {
+      date: selectedDate,
+      reason: blockReason.trim() || 'Personal Appointment',
+      allDay: blockAllDay,
+      startTime: blockAllDay ? '00:00' : blockStart,
+      endTime: blockAllDay ? '23:59' : blockEnd,
+      createdAt: new Date().toISOString(),
+    });
+    setBlockReason('');
+    showToast(
+      blockAllDay
+        ? `Blocked full day (${formatReadableDate(selectedDate)}).`
+        : `Blocked ${blockStart}–${blockEnd} (plus 1hr buffer before & after).`
+    );
+  };
+
+  const handleDeleteBlock = async (id) => {
+    if (!db) return;
+    await deleteDoc(doc(db, 'unavailability', id));
+    showToast('Removed unavailability block.');
+  };
+
+  const handleAddManualLesson = async (e) => {
+    e.preventDefault();
+    if (!db) return;
+    const pupilObj = pupils.find((p) => p.id === manualPupilId);
+    if (!pupilObj) {
+      showToast('Please select a pupil first.', 'error');
+      return;
+    }
+    const hrs = manualDuration / 60;
+    const price =
+      Math.round(
+        Number(pupilObj.hourlyRate || schoolSettings.hourlyRate || 38) *
+          hrs *
+          100
+      ) / 100;
+    await addDoc(collection(db, 'lessons'), {
+      pupilId: pupilObj.id,
+      pupilName: pupilObj.name,
+      pupilEmail: pupilObj.email,
+      pupilPhone: pupilObj.phone || '',
+      date: selectedDate,
+      startTime: manualTime,
+      endTime: minutesToTime(timeToMinutes(manualTime) + manualDuration),
+      durationMinutes: manualDuration,
+      pickupAddress: pupilObj.pickupAddress || '',
+      status: 'confirmed',
+      price,
+      paid: false,
+      paymentMethod: 'cash',
+      paymentStatus: 'Cash Due on Lesson',
+      createdAt: new Date().toISOString(),
+    });
+    showToast(
+      `Added lesson for ${pupilObj.name} on ${formatReadableDate(selectedDate)}.`
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, -1))}
+            className="p-2 rounded-xl border border-slate-200 hover:bg-slate-50"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+          <input
+            type="date"
+            value={selectedDate}
+            onChange={(e) => setSelectedDate(e.target.value)}
+            className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-bold text-sm"
+          />
+          <button
+            type="button"
+            onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, 1))}
+            className="p-2 rounded-xl border border-slate-200 hover:bg-slate-50"
+          >
+            <ChevronRight className="w-5 h-5" />
+          </button>
+        </div>
+        <span className="text-sm font-extrabold text-slate-900">
+          {formatReadableDate(selectedDate)}
+        </span>
+      </div>
+
+      <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <h2 className="text-lg font-extrabold text-slate-900">
+          Schedule for {formatReadableDate(selectedDate)}
+        </h2>
+
+        {dayShifts.map((s) => {
+          const bufStart = minutesToTime(
+            Math.max(0, Number(s.startMinutes || 0) - 60)
+          );
+          const bufEnd = minutesToTime(
+            Math.min(1440, Number(s.endMinutes || 0) + 60)
+          );
+          return (
+            <div
+              key={s.id}
+              className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-900"
+            >
+              <p className="font-extrabold">
+                Work Shift: {s.title || 'Connecteam Shift'}
+              </p>
+              <p className="mt-0.5">
+                {s.allDay
+                  ? 'All Day Shift'
+                  : `${minutesToTime(s.startMinutes)}–${minutesToTime(
+                      s.endMinutes
+                    )} (Pupil bookings blocked ${bufStart}–${bufEnd} incl. 1hr buffer)`}
+              </p>
+            </div>
+          );
+        })}
+
+        {dayBlocks.map((b) => {
+          const bufStart = minutesToTime(
+            Math.max(0, timeToMinutes(b.startTime) - 60)
+          );
+          const bufEnd = minutesToTime(
+            Math.min(1440, timeToMinutes(b.endTime) + 60)
+          );
+          return (
+            <div
+              key={b.id}
+              className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center justify-between gap-3"
+            >
+              <div>
+                <p className="font-extrabold">Blocked: {b.reason}</p>
+                <p className="mt-0.5">
+                  {b.allDay
+                    ? 'All Day Unavailable'
+                    : `${b.startTime}–${b.endTime} (Pupils blocked ${bufStart}–${bufEnd} with 1hr buffer before & after)`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleDeleteBlock(b.id)}
+                className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold hover:bg-amber-100"
+              >
+                Remove
+              </button>
+            </div>
+          );
+        })}
+
+        {dayLessons.length === 0 &&
+        dayShifts.length === 0 &&
+        dayBlocks.length === 0 ? (
+          <p className="text-sm text-slate-500 py-4">
+            No lessons, shifts, or blocks scheduled on this day.
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {dayLessons.map((l) => (
+              <div
+                key={l.id}
+                className="p-3.5 rounded-xl bg-blue-50/70 border border-blue-200 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div>
+                  <p className="text-sm font-extrabold text-slate-900">
+                    {l.startTime}–{l.endTime} • {l.pupilName}
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    {l.pickupAddress || 'Standard pick-up'} •{' '}
+                    {l.paid ? 'Paid' : `Cash £${Number(l.price || 0).toFixed(2)}`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onCancelLesson(l)}
+                  className="px-3 py-1.5 rounded-xl bg-white border border-red-200 text-red-600 text-xs font-bold hover:bg-red-50"
+                >
+                  Cancel Lesson
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <form
+          onSubmit={handleAddBlock}
+          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4"
+        >
+          <div>
+            <h3 className="text-base font-extrabold text-slate-900">
+              Block Out Unavailable Time
+            </h3>
+            <p className="text-xs text-slate-500">
+              Timed appointments automatically block 1 hour before and 1 hour after so pupils cannot book too close to your appointment.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Reason / Appointment
+            </label>
+            <input
+              type="text"
+              value={blockReason}
+              onChange={(e) => setBlockReason(e.target.value)}
+              placeholder="e.g. Dentist / MOT / Personal"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+            />
+          </div>
+
+          <label className="inline-flex items-center gap-2.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={blockAllDay}
+              onChange={(e) => setBlockAllDay(e.target.checked)}
+              className="w-4 h-4 rounded"
+            />
+            <span className="text-xs font-bold text-slate-800">
+              Block Entire Day
+            </span>
+          </label>
+
+          {!blockAllDay && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                  Start Time
+                </label>
+                <input
+                  type="time"
+                  value={blockStart}
+                  onChange={(e) => setBlockStart(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                  End Time
+                </label>
+                <input
+                  type="time"
+                  value={blockEnd}
+                  onChange={(e) => setBlockEnd(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                />
+              </div>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            className="w-full py-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow"
+          >
+            Save Unavailable Block
+          </button>
+        </form>
+
+        <form
+          onSubmit={handleAddManualLesson}
+          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4"
+        >
+          <div>
+            <h3 className="text-base font-extrabold text-slate-900">
+              Add Lesson to Diary
+            </h3>
+            <p className="text-xs text-slate-500">
+              Manually schedule a lesson on {formatReadableDate(selectedDate)}.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Pupil
+            </label>
+            <select
+              value={manualPupilId}
+              onChange={(e) => setManualPupilId(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
+            >
+              {pupils.length === 0 && (
+                <option value="">No pupils registered</option>
+              )}
+              {pupils.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                Start Time
+              </label>
+              <input
+                type="time"
+                value={manualTime}
+                onChange={(e) => setManualTime(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                Duration
+              </label>
+              <select
+                value={manualDuration}
+                onChange={(e) => setManualDuration(Number(e.target.value))}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
+              >
+                <option value={60}>1 Hour</option>
+                <option value={90}>1.5 Hours</option>
+                <option value={120}>2 Hours</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow"
+          >
+            Add Lesson to Schedule
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// INSTRUCTOR VIEW 3: PUPILS DIRECTORY, PAYMENTS & SYLLABUS TRACKER
+// ============================================================================
+function InstructorPupilsDirectoryView({
+  pupils,
+  lessons,
+  schoolSettings,
+  showToast,
+}) {
+  const [selectedPupilId, setSelectedPupilId] = useState(pupils[0]?.id || '');
+  const [customRateInput, setCustomRateInput] = useState('');
+
+  useEffect(() => {
+    if (!selectedPupilId && pupils.length > 0) {
+      setSelectedPupilId(pupils[0].id);
+    }
+  }, [pupils, selectedPupilId]);
+
+  const activePupil = pupils.find((p) => p.id === selectedPupilId) || null;
+
+  useEffect(() => {
+    if (activePupil) {
+      setCustomRateInput(
+        String(activePupil.hourlyRate ?? schoolSettings.hourlyRate ?? 38)
+      );
+    }
+  }, [activePupil, schoolSettings.hourlyRate]);
+
+  const pupilLessons = useMemo(
+    () =>
+      lessons
+        .filter((l) => l.pupilId === activePupil?.id)
+        .sort((a, b) =>
+          `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`)
+        ),
+    [lessons, activePupil?.id]
+  );
+
+  const handleUpdateSyllabus = async (updatedProgress) => {
+    if (!db || !activePupil) return;
+    await updateDoc(doc(db, 'pupils', activePupil.id), {
+      syllabusProgress: updatedProgress,
+    });
+  };
+
+  const handleSavePupilRate = async () => {
+    if (!db || !activePupil) return;
+    const rate = Math.max(10, Number(customRateInput) || 38);
+    await updateDoc(doc(db, 'pupils', activePupil.id), {
+      hourlyRate: rate,
+    });
+    showToast(`Updated ${activePupil.name}'s hourly rate to £${rate}/hr.`);
+  };
+
+  const handleToggleLicenceVerified = async () => {
+    if (!db || !activePupil) return;
+    const nextVal = !activePupil.licenceVerified;
+    await updateDoc(doc(db, 'pupils', activePupil.id), {
+      licenceVerified: nextVal,
+    });
+    showToast(
+      nextVal
+        ? `Marked ${activePupil.name}'s driving licence as verified.`
+        : `Reset licence verification for ${activePupil.name}.`
+    );
+  };
+
+  if (pupils.length === 0) {
+    return (
+      <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center text-slate-500">
+        No pupils have registered yet.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <label className="text-xs font-bold uppercase text-slate-500">
+            Select Pupil:
+          </label>
+          <select
+            value={selectedPupilId}
+            onChange={(e) => setSelectedPupilId(e.target.value)}
+            className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-extrabold text-sm"
+          >
+            {pupils.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {activePupil && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="px-3 py-1.5 rounded-full bg-slate-100 font-bold text-slate-700">
+              {activePupil.transmission || 'Manual'} • {activePupil.postcode}
+            </span>
+            <button
+              type="button"
+              onClick={handleToggleLicenceVerified}
+              className={`px-3 py-1.5 rounded-full font-bold ${
+                activePupil.licenceVerified
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {activePupil.licenceVerified
+                ? '✓ Licence Verified'
+                : 'Verify Licence'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {activePupil && (
+        <>
+          <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            <div className="space-y-1">
+              <p className="font-bold uppercase text-slate-400">Contact</p>
+              <p className="font-bold text-slate-900 text-sm">
+                {activePupil.name}
+              </p>
+              <p className="text-slate-600">{activePupil.email}</p>
+              <p className="text-slate-600">{activePupil.phone || 'No phone'}</p>
+              <p className="text-slate-600">{activePupil.pickupAddress}</p>
+            </div>
+
+            <div className="space-y-1">
+              <p className="font-bold uppercase text-slate-400">
+                DVSA Licence Details
+              </p>
+              <p className="text-slate-700">
+                Driver No:{' '}
+                <strong className="font-mono">
+                  {activePupil.licenceNumber || 'Not entered'}
+                </strong>
+              </p>
+              <p className="text-slate-700">
+                Check Code:{' '}
+                <strong className="font-mono">
+                  {activePupil.dvlaCheckCode || 'Not sent'}
+                </strong>
+              </p>
+              <p className="text-slate-700">
+                Glasses/Lenses:{' '}
+                <strong>{activePupil.wearsGlasses ? 'Yes' : 'No'}</strong>
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <p className="font-bold uppercase text-slate-400">
+                Pupil Hourly Rate (£)
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  value={customRateInput}
+                  onChange={(e) => setCustomRateInput(e.target.value)}
+                  className="w-24 px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-bold text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={handleSavePupilRate}
+                  className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold"
+                >
+                  Save Rate
+                </button>
+              </div>
+              <p className="text-slate-500">
+                Block Hours Remaining:{' '}
+                <strong>
+                  {Number(activePupil.blockHoursRemaining || 0)} hrs
+                </strong>
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+            <h3 className="text-base font-extrabold text-slate-900">
+              Lesson & Payment History ({pupilLessons.length})
+            </h3>
+            {pupilLessons.length === 0 ? (
+              <p className="text-xs text-slate-500">No lessons recorded yet.</p>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {pupilLessons.slice(0, 10).map((l) => (
+                  <div
+                    key={l.id}
+                    className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <span>
+                      <strong>{formatReadableDate(l.date)}</strong> ({l.startTime}–
+                      {l.endTime}) • {l.status}
+                    </span>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full font-bold ${
+                        l.paid
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {l.paymentStatus || (l.paid ? 'Paid' : `£${l.price} Due`)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <SyllabusFlowchartView
+            currentUser={activePupil}
+            editable={true}
+            onUpdateProgress={handleUpdateSyllabus}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// INSTRUCTOR VIEW 4: SETTINGS, SECURITY (PIN/BIOMETRICS), PRICING, ROTA, TERMS
+// ============================================================================
+function InstructorSettingsView({
+  currentUser,
+  schoolSettings,
+  rotaEvents,
+  syncRotaFromUrl,
+  showToast,
+}) {
+  const [hourlyRate, setHourlyRate] = useState(
+    String(schoolSettings.hourlyRate ?? 38)
+  );
+  const [block10Rate, setBlock10Rate] = useState(
+    String(schoolSettings.block10Rate ?? 360)
+  );
+  const [rotaUrl, setRotaUrl] = useState(schoolSettings.rotaUrl || '');
+  const [termsText, setTermsText] = useState(
+    schoolSettings.termsText || DEFAULT_TERMS_TEXT
+  );
+  const [stripeLinks, setStripeLinks] = useState({
+    h1: schoolSettings.stripeLinks?.h1 || '',
+    h15: schoolSettings.stripeLinks?.h15 || '',
+    h2: schoolSettings.stripeLinks?.h2 || '',
+    block10: schoolSettings.stripeLinks?.block10 || '',
+  });
+  const [instPin, setInstPin] = useState(currentUser?.pin || '');
+  const [syncing, setSyncing] = useState(false);
+
+  const handleSaveSettings = async (e) => {
+    e.preventDefault();
+    if (!db) return;
+    await setDoc(
+      doc(db, 'settings', 'schoolConfig'),
+      {
+        ...schoolSettings,
+        hourlyRate: Number(hourlyRate) || 38,
+        block10Rate: Number(block10Rate) || 360,
+        rotaUrl: rotaUrl.trim(),
+        termsText,
+        stripeLinks,
+      },
+      { merge: true }
+    );
+    showToast('School settings saved.');
+  };
+
+  const handleSaveInstructorSecurity = async () => {
+    if (instPin && !/^\d{4}$/.test(instPin.trim())) {
+      showToast('PIN must be 4 digits.', 'error');
+      return;
+    }
+    if (db && !isPreviewDemoMode && currentUser?.id) {
+      await updateDoc(doc(db, 'instructors', currentUser.id), {
+        pin: instPin.trim(),
+      });
+    }
+    showToast('Instructor 4-digit PIN saved.');
+  };
+
+  const handleEnableInstructorBiometrics = async () => {
+    try {
+      const credId = await enrollDeviceBiometric(currentUser);
+      if (db && !isPreviewDemoMode && currentUser?.id) {
+        await updateDoc(doc(db, 'instructors', currentUser.id), {
+          biometricCredentialId: credId,
+        });
+      }
+      showToast('Biometrics (Face ID / Touch ID) enabled for your instructor account!');
+    } catch (err) {
+      showToast(err?.message || 'Could not enable biometrics.', 'error');
+    }
+  };
+
+  const handleManualSync = async () => {
+    setSyncing(true);
+    await syncRotaFromUrl(rotaUrl, false);
+    setSyncing(false);
+  };
+
+  const handleIcsUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !db) return;
+    const text = await file.text();
+    const parsed = parseIcsEvents(text);
+    await Promise.all(
+      parsed.map((ev) =>
+        setDoc(doc(db, 'rotaEvents', ev.id.replace(/[^a-zA-Z0-9_-]/g, '_')), ev)
+      )
+    );
+    showToast(`Imported ${parsed.length} shift(s) from ${file.name}.`);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Instructor Quick Sign-In Security (PIN & Biometrics) */}
+      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <div>
+          <h2 className="text-lg font-extrabold text-slate-900">
+            My Quick Sign-In Security (4-Digit PIN & Biometrics)
+          </h2>
+          <p className="text-xs text-slate-500">
+            Configure your 4-digit PIN or Face ID / Touch ID on this device for fast sign-in.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              4-Digit Quick PIN
+            </label>
+            <input
+              type="text"
+              inputMode="numeric"
+              maxLength={4}
+              value={instPin}
+              onChange={(e) =>
+                setInstPin(e.target.value.replace(/\D/g, '').slice(0, 4))
+              }
+              placeholder="e.g. 2026"
+              className="w-32 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveInstructorSecurity}
+            className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs"
+          >
+            Save PIN
+          </button>
+          <button
+            type="button"
+            onClick={handleEnableInstructorBiometrics}
+            className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs inline-flex items-center gap-1.5"
+          >
+            <Fingerprint className="w-4 h-4" />
+            {currentUser?.biometricCredentialId
+              ? 'Re-register Biometrics'
+              : 'Enable Biometrics / Face ID'}
+          </button>
+        </div>
+      </div>
+
+      <form onSubmit={handleSaveSettings} className="space-y-6">
+        {/* Pricing */}
+        <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+          <h2 className="text-lg font-extrabold text-slate-900">
+            Lesson Pricing
+          </h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                Standard Hourly Rate (£)
+              </label>
+              <input
+                type="number"
+                value={hourlyRate}
+                onChange={(e) => setHourlyRate(e.target.value)}
+                className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                10-Hour Block Price (£)
+              </label>
+              <input
+                type="number"
+                value={block10Rate}
+                onChange={(e) => setBlock10Rate(e.target.value)}
+                className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Connecteam / Work Rota Sync */}
+        <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                Work Rota & External Calendar Sync (.ics)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Automatically blocks pupil bookings during your Connecteam shifts (plus 1 hour before & after).
+              </p>
+            </div>
+            <span className="px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 text-xs font-bold">
+              Synced Rota Shifts in App: {rotaEvents.length}
+            </span>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Google Calendar / Connecteam .ics URL
+            </label>
+            <input
+              type="text"
+              value={rotaUrl}
+              onChange={(e) => setRotaUrl(e.target.value)}
+              placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+              className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-mono"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={handleManualSync}
+              disabled={syncing}
+              className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs inline-flex items-center gap-1.5"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`}
+              />
+              {syncing ? 'Syncing...' : 'Sync Rota URL Now'}
+            </button>
+
+            <label className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-bold text-xs cursor-pointer inline-flex items-center gap-1.5">
+              <Upload className="w-3.5 h-3.5" />
+              Upload .ics File
+              <input
+                type="file"
+                accept=".ics,text/calendar"
+                onChange={handleIcsUpload}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* Optional Fallback Stripe Payment Links */}
+        <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+          <div>
+            <h2 className="text-lg font-extrabold text-slate-900">
+              Stripe Online Payments (Optional Payment Link Fallbacks)
+            </h2>
+            <p className="text-xs text-slate-500">
+              Dynamic Stripe Checkout is active via Vercel. You can optionally add backup Payment Links below.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <input
+              type="url"
+              value={stripeLinks.h1}
+              onChange={(e) =>
+                setStripeLinks({ ...stripeLinks, h1: e.target.value })
+              }
+              placeholder="1 Hour Payment Link (https://buy.stripe.com/...)"
+              className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+            />
+            <input
+              type="url"
+              value={stripeLinks.h15}
+              onChange={(e) =>
+                setStripeLinks({ ...stripeLinks, h15: e.target.value })
+              }
+              placeholder="1.5 Hours Payment Link (https://buy.stripe.com/...)"
+              className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+            />
+            <input
+              type="url"
+              value={stripeLinks.h2}
+              onChange={(e) =>
+                setStripeLinks({ ...stripeLinks, h2: e.target.value })
+              }
+              placeholder="2 Hours Payment Link (https://buy.stripe.com/...)"
+              className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+            />
+            <input
+              type="url"
+              value={stripeLinks.block10}
+              onChange={(e) =>
+                setStripeLinks({ ...stripeLinks, block10: e.target.value })
+              }
+              placeholder="10-Hour Block Payment Link (https://buy.stripe.com/...)"
+              className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+            />
+          </div>
+        </div>
+
+        {/* Pupil Terms & Conditions */}
+        <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-extrabold text-slate-900">
+              Pupil Terms & Conditions
+            </h2>
+            <button
+              type="button"
+              onClick={() => setTermsText(DEFAULT_TERMS_TEXT)}
+              className="text-xs font-bold text-blue-600 hover:underline"
+            >
+              Reset to Default Template
+            </button>
+          </div>
+          <textarea
+            rows={10}
+            value={termsText}
+            onChange={(e) => setTermsText(e.target.value)}
+            className="w-full p-4 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs leading-relaxed"
+          />
+        </div>
+
+        <button
+          type="submit"
+          className="px-6 py-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm shadow"
+        >
+          Save All Settings
+        </button>
+      </form>
+    </div>
+  );
+}
+
+// ============================================================================
+// PUPIL VIEW 1: LESSON BOOKING HOMEPAGE
+// ============================================================================
+function PupilBookingView({
+  currentUser,
+  lessons,
+  rotaEvents,
+  unavailability,
+  schoolSettings,
+  onBookLessons,
+  onGoToProfile,
+}) {
+  const tomorrowStr = addDaysToDateStr(toLocalDateStr(new Date()), 1);
+  const [selectedDate, setSelectedDate] = useState(tomorrowStr);
+  const [durationMinutes, setDurationMinutes] = useState(60);
+  const [selectedTime, setSelectedTime] = useState('');
+  const [repeatWeeks, setRepeatWeeks] = useState(1);
+  const [pickupChoice, setPickupChoice] = useState(
+    currentUser.pickupAddress || ''
+  );
+  const [notes, setNotes] = useState('');
+  const [paymentChoice, setPaymentChoice] = useState('stripe_online');
+  const [submitting, setSubmitting] = useState(false);
+
+  const slots = useMemo(
+    () =>
+      computeSlotAvailability({
+        dateStr: selectedDate,
+        durationMinutes,
+        lessons,
+        rotaEvents,
+        unavailability,
+        workingHours: schoolSettings.workingHours,
+      }),
+    [
+      selectedDate,
+      durationMinutes,
+      lessons,
+      rotaEvents,
+      unavailability,
+      schoolSettings.workingHours,
+    ]
+  );
+
+  const availableSlots = slots.filter((s) => s.available);
+
+  useEffect(() => {
+    if (
+      availableSlots.length > 0 &&
+      !availableSlots.some((s) => s.startTime === selectedTime)
+    ) {
+      setSelectedTime(availableSlots[0].startTime);
+    } else if (availableSlots.length === 0) {
+      setSelectedTime('');
+    }
+  }, [availableSlots, selectedTime]);
+
+  const hourlyRate = Number(
+    currentUser.hourlyRate || schoolSettings.hourlyRate || 38
+  );
+  const hoursPerLesson = durationMinutes / 60;
+  const pricePerLesson = Math.round(hourlyRate * hoursPerLesson * 100) / 100;
+  const totalAmount = Math.round(pricePerLesson * repeatWeeks * 100) / 100;
+  const hasEnoughBlockCredit =
+    Number(currentUser.blockHoursRemaining || 0) >=
+    hoursPerLesson * repeatWeeks;
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!selectedTime) return;
+    setSubmitting(true);
+    const datesList = Array.from({ length: repeatWeeks }, (_, i) =>
+      addDaysToDateStr(selectedDate, i * 7)
+    );
+    await onBookLessons({
+      datesList,
+      startTime: selectedTime,
+      durationMinutes,
+      pickupAddress: pickupChoice || currentUser.pickupAddress,
+      notes,
+      paymentChoice,
+    });
+    setSubmitting(false);
+  };
+
+  return (
+    <div className="space-y-6">
+      {!currentUser.licenceNumber && (
+        <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs sm:text-sm text-blue-900">
+            <strong>Action Required Before 1st Lesson:</strong> Please add your
+            16-character UK Driving Licence number & DVSA Check Code.
+          </div>
+          <button
+            type="button"
+            onClick={onGoToProfile}
+            className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold"
+          >
+            Add Licence Details →
+          </button>
+        </div>
+      )}
+
+      <form
+        onSubmit={handleSubmit}
+        className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-5"
+      >
+        <div>
+          <h2 className="text-lg font-extrabold text-slate-900">
+            Book a Driving Lesson
+          </h2>
+          <p className="text-xs text-slate-500">
+            Your rate: £{hourlyRate.toFixed(2)}/hr • Block credits remaining:{' '}
+            <strong>{Number(currentUser.blockHoursRemaining || 0)} hrs</strong>
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Lesson Date
+            </label>
+            <input
+              type="date"
+              min={toLocalDateStr(new Date())}
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Duration
+            </label>
+            <select
+              value={durationMinutes}
+              onChange={(e) => setDurationMinutes(Number(e.target.value))}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
+            >
+              <option value={60}>1 Hour (£{hourlyRate.toFixed(2)})</option>
+              <option value={90}>
+                1.5 Hours (£{(hourlyRate * 1.5).toFixed(2)})
+              </option>
+              <option value={120}>
+                2 Hours (£{(hourlyRate * 2).toFixed(2)})
+              </option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Repeat Weekly
+            </label>
+            <select
+              value={repeatWeeks}
+              onChange={(e) => setRepeatWeeks(Number(e.target.value))}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
+            >
+              <option value={1}>Single Lesson (1 week)</option>
+              <option value={2}>2 Weekly Lessons</option>
+              <option value={4}>4 Weekly Lessons</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-bold text-slate-700 uppercase mb-2">
+            Available Start Times on {formatReadableDate(selectedDate)}
+          </label>
+          {availableSlots.length === 0 ? (
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
+              No open slots available on this date (instructor working or fully
+              booked). Please choose another day.
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+              {availableSlots.map((slot) => (
+                <button
+                  key={slot.startTime}
+                  type="button"
+                  onClick={() => setSelectedTime(slot.startTime)}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-extrabold border transition ${
+                    selectedTime === slot.startTime
+                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                      : 'bg-white text-slate-800 border-slate-300 hover:border-blue-400'
+                  }`}
+                >
+                  {slot.startTime}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Pick-Up Address
+            </label>
+            <select
+              value={pickupChoice}
+              onChange={(e) => setPickupChoice(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+            >
+              {currentUser.pickupAddress && (
+                <option value={currentUser.pickupAddress}>
+                  Home: {currentUser.pickupAddress}
+                </option>
+              )}
+              {(currentUser.savedLocations || []).map((loc, idx) => (
+                <option key={idx} value={`${loc.address}, ${loc.postcode}`}>
+                  {loc.label}: {loc.address} ({loc.postcode})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Notes for Instructor (Optional)
+            </label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. Practise roundabouts or bay parking"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-2.5 pt-2 border-t border-slate-100">
+          <label className="block text-xs font-bold text-slate-700 uppercase">
+            Payment Method
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setPaymentChoice('stripe_online')}
+              className={`p-3.5 rounded-xl border-2 text-left transition ${
+                paymentChoice === 'stripe_online'
+                  ? 'border-blue-600 bg-blue-50/60'
+                  : 'border-slate-200 bg-white hover:border-slate-300'
+              }`}
+            >
+              <p className="text-sm font-extrabold text-slate-900">
+                Pay Online Now (£{totalAmount.toFixed(2)})
+              </p>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Card, Apple Pay, or Google Pay via Stripe
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPaymentChoice('cash')}
+              className={`p-3.5 rounded-xl border-2 text-left transition ${
+                paymentChoice === 'cash'
+                  ? 'border-blue-600 bg-blue-50/60'
+                  : 'border-slate-200 bg-white hover:border-slate-300'
+              }`}
+            >
+              <p className="text-sm font-extrabold text-slate-900">
+                Pay Cash on Lesson (£{totalAmount.toFixed(2)})
+              </p>
+              <p className="text-xs text-slate-600 mt-0.5">
+                If cancelled &lt;48hrs before start, fee is due at start of next lesson
+              </p>
+            </button>
+          </div>
+
+          {hasEnoughBlockCredit && (
+            <button
+              type="button"
+              onClick={() => setPaymentChoice('block_credit')}
+              className={`w-full p-3 rounded-xl border-2 text-left text-xs font-bold transition ${
+                paymentChoice === 'block_credit'
+                  ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                  : 'border-slate-200 bg-white text-slate-700'
+              }`}
+            >
+              Use Prepaid 10-Hour Block Credit ({currentUser.blockHoursRemaining}{' '}
+              hrs available)
+            </button>
+          )}
+        </div>
+
+        <button
+          type="submit"
+          disabled={!selectedTime || submitting}
+          className={`w-full py-3.5 rounded-xl font-extrabold text-white text-sm shadow transition ${
+            !selectedTime || submitting
+              ? 'bg-slate-300 cursor-not-allowed'
+              : 'bg-blue-600 hover:bg-blue-700'
+          }`}
+        >
+          {submitting
+            ? 'Booking Lesson...'
+            : paymentChoice === 'stripe_online'
+            ? `Continue to Online Payment (£${totalAmount.toFixed(2)}) →`
+            : `Confirm Lesson Booking (£${totalAmount.toFixed(2)} Cash)`}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+// ============================================================================
+// PUPIL VIEW 2: LESSON DIARY, 48-HR CANCELLATION & COSTS
+// ============================================================================
+function PupilLessonDiaryAndCostsView({
+  currentUser,
+  lessons,
+  onCancelLesson,
+}) {
+  const myLessons = useMemo(
+    () =>
+      lessons
+        .filter((l) => l.pupilId === currentUser.id)
+        .sort((a, b) =>
+          `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`)
+        ),
+    [lessons, currentUser.id]
+  );
+
+  const lateFeesOwed = myLessons.filter(
+    (l) => l.lateCancellationFeeOwed && !l.paid
+  );
+  const lateFeeTotal = lateFeesOwed.reduce(
+    (sum, l) => sum + Number(l.price || 0),
+    0
+  );
+
+  return (
+    <div className="space-y-6">
+      {lateFeesOwed.length > 0 && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-xs sm:text-sm text-amber-950">
+          <strong>Outstanding 48-Hour Late Cancellation Balance:</strong> £
+          {lateFeeTotal.toFixed(2)} owed from {lateFeesOwed.length} late-cancelled
+          cash lesson(s). As per Terms & Conditions, this will be collected at
+          the start of your next lesson alongside that lesson&apos;s fee.
+        </div>
+      )}
+
+      <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <h2 className="text-lg font-extrabold text-slate-900">
+          My Booked & Past Lessons
+        </h2>
+
+        {myLessons.length === 0 ? (
+          <p className="text-sm text-slate-500 py-6 text-center">
+            You haven&apos;t booked any lessons yet.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {myLessons.map((l) => {
+              const isUpcoming = l.status !== 'cancelled';
+              const hrsLeft = hoursUntilLesson(l.date, l.startTime);
+              return (
+                <div
+                  key={l.id}
+                  className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-extrabold text-sm text-slate-900">
+                        {formatReadableDate(l.date)} • {l.startTime}–{l.endTime}
+                      </span>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                          l.status === 'cancelled'
+                            ? 'bg-red-100 text-red-700'
+                            : l.paid
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {l.paymentStatus ||
+                          (l.paid ? 'Paid' : `£${l.price} Cash Due`)}
+                      </span>
+                    </div>
+                    {l.pickupAddress && (
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Pick-up: {l.pickupAddress}
+                      </p>
+                    )}
+                  </div>
+
+                  {isUpcoming && hrsLeft > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelLesson(l)}
+                      className="px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold self-start sm:self-center"
+                    >
+                      {hrsLeft < 48
+                        ? 'Cancel (<48h — Fee Applies)'
+                        : 'Cancel Lesson'}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
