@@ -586,6 +586,10 @@ const computeSlotAvailability = ({
     });
 
   // 3. Work rota shifts (1 hour before and 1 hour after each shift, ignoring REST DAY)
+  const now = new Date();
+  const isToday = targetDate === getTodayDateStr();
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+
   rotaEvents
     .filter(
       (r) =>
@@ -594,8 +598,12 @@ const computeSlotAvailability = ({
         !/\brest\s*day\b/i.test(String(r.title || ''))
     )
     .forEach((r) => {
-      const startWithBuffer = r.allDay ? 0 : Math.max(0, (Number(r.startMinutes) || 0) - 60);
-      const endWithBuffer = r.allDay ? 24 * 60 : Math.min(24 * 60, (Number(r.endMinutes) || 0) + 60);
+      const rawStart = Number(r.startMinutes);
+      const rawEnd = Number(r.endMinutes);
+      const hasValidTimes = !Number.isNaN(rawStart) && !Number.isNaN(rawEnd);
+      const isAllDayShift = Boolean(r.allDay) || !hasValidTimes || (rawStart === 0 && rawEnd >= 1430);
+      const startWithBuffer = isAllDayShift ? 0 : Math.max(0, rawStart - 60);
+      const endWithBuffer = isAllDayShift ? 24 * 60 : Math.min(24 * 60, rawEnd + 60);
       blockedIntervals.push({
         type: 'rota',
         start: startWithBuffer,
@@ -610,7 +618,13 @@ const computeSlotAvailability = ({
     let available = true;
     let conflictReason = '';
 
+    if (targetDate < getTodayDateStr() || (isToday && start <= nowMinutes)) {
+      available = false;
+      conflictReason = 'Time has already passed';
+    }
+
     for (const block of blockedIntervals) {
+      if (!available) break;
       if (block.type === 'lesson') {
         if (block.end <= start) {
           const driveMins = estimateTravelMinutes(block.dropoffArea, pickupArea);
@@ -1327,6 +1341,19 @@ export default function App() {
       (m) => m.toId === currentUser.id && !m.read && validSenderIds.has(m.fromId)
     ).length;
   }, [messages, currentUser, accounts, isInstructor]);
+
+  // Auto-sync saved public .ics URL (or default Connecteam Google Calendar ID) silently
+  const autoSyncedUrlRef = useRef('');
+  useEffect(() => {
+    const feedTarget = (schoolSettings.rotaUrl || schoolSettings.googleCalendarId || '').trim();
+    if (!feedTarget) return;
+    if (autoSyncedUrlRef.current === feedTarget) return;
+    autoSyncedUrlRef.current = feedTarget;
+
+    fetchRotaTextWithFallback(feedTarget)
+      .then((text) => handleSyncRotaFromText(text, schoolSettings.rotaUrl || '', true))
+      .catch(() => {});
+  }, [schoolSettings.rotaUrl, schoolSettings.googleCalendarId]);
 
   // ============================================================================
   // EMAILJS HELPER (SUPPORTS MULTIPLE SERVICES WITH AUTOMATIC FAILOVER)
@@ -2406,18 +2433,6 @@ export default function App() {
     }
     return true;
   };
-
-  // Auto-sync saved public .ics URL silently when instructor signs in
-  const autoSyncedUrlRef = useRef('');
-  useEffect(() => {
-    if (!isInstructor || !schoolSettings.rotaUrl) return;
-    if (autoSyncedUrlRef.current === schoolSettings.rotaUrl) return;
-    autoSyncedUrlRef.current = schoolSettings.rotaUrl;
-
-    fetchRotaTextWithFallback(schoolSettings.rotaUrl)
-      .then((text) => handleSyncRotaFromText(text, schoolSettings.rotaUrl, true))
-      .catch(() => {});
-  }, [isInstructor, schoolSettings.rotaUrl]);
 
   // ============================================================================
   // 6. AUTHENTICATION SCREEN
