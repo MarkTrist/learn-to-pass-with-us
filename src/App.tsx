@@ -43,30 +43,37 @@ import {
 } from 'firebase/auth';
 
 // ============================================================================
-// FIREBASE INITIALIZATION (Safe env lookup without esbuild empty-import-meta warning)
+// FIREBASE INITIALIZATION
 // ============================================================================
-const getViteEnv = () => {
+const readEnv = (key) => {
   try {
-    // eslint-disable-next-line no-new-func
-    return Function('return import.meta.env')() || {};
+    if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env[key]) {
+      return import.meta.env[key];
+    }
   } catch {
-    return (typeof process !== 'undefined' && process.env) || {};
+    // ignore if unavailable
   }
+  try {
+    if (typeof process !== 'undefined' && process.env && process.env[key]) {
+      return process.env[key];
+    }
+  } catch {
+    // ignore
+  }
+  return '';
 };
 
-const viteEnv = getViteEnv();
-
 const firebaseConfig = {
-  apiKey: viteEnv.VITE_FIREBASE_API_KEY || '',
+  apiKey: readEnv('VITE_FIREBASE_API_KEY'),
   authDomain:
-    viteEnv.VITE_FIREBASE_AUTH_DOMAIN || 'learn-2-pass-with-us.firebaseapp.com',
-  projectId: viteEnv.VITE_FIREBASE_PROJECT_ID || 'learn-2-pass-with-us',
+    readEnv('VITE_FIREBASE_AUTH_DOMAIN') || 'learn-2-pass-with-us.firebaseapp.com',
+  projectId: readEnv('VITE_FIREBASE_PROJECT_ID') || 'learn-2-pass-with-us',
   storageBucket:
-    viteEnv.VITE_FIREBASE_STORAGE_BUCKET || 'learn-2-pass-with-us.appspot.com',
+    readEnv('VITE_FIREBASE_STORAGE_BUCKET') || 'learn-2-pass-with-us.appspot.com',
   messagingSenderId:
-    viteEnv.VITE_FIREBASE_MESSAGING_SENDER_ID || '123456789012',
+    readEnv('VITE_FIREBASE_MESSAGING_SENDER_ID') || '123456789012',
   appId:
-    viteEnv.VITE_FIREBASE_APP_ID || '1:123456789012:web:abcdef1234567890',
+    readEnv('VITE_FIREBASE_APP_ID') || '1:123456789012:web:abcdef1234567890',
 };
 
 const hasFirebaseKey = Boolean(firebaseConfig.apiKey);
@@ -868,20 +875,23 @@ export default function App() {
   // ROTA SYNC HELPER
   // ============================================================================
   const syncRotaFromUrl = async (urlOverride, silent = false) => {
-    const targetUrl = (urlOverride || schoolSettings.rotaUrl || '').trim();
-    if (!targetUrl) return;
-    if (!hasFirebaseKey) {
-      if (!silent) {
-        showToast(
-          'Rota sync is paused without Firebase env keys—active on live deployment.',
-          'info'
-        );
-      }
+    let targetUrl = (urlOverride || schoolSettings.rotaUrl || '').trim();
+    if (!targetUrl) {
+      if (!silent) showToast('Please enter your Connecteam / Google Calendar .ics URL first.', 'error');
       return;
+    }
+
+    if (!targetUrl.startsWith('http') && targetUrl.includes('@')) {
+      targetUrl = `https://calendar.google.com/calendar/ical/${encodeURIComponent(
+        targetUrl
+      )}/public/basic.ics`;
     }
 
     try {
       let icsText = '';
+      let proxyErrorMsg = '';
+
+      // 1. Try Vercel serverless proxy (/api/sync-rota)
       try {
         const proxyRes = await fetch('/api/sync-rota', {
           method: 'POST',
@@ -890,22 +900,45 @@ export default function App() {
         });
         if (proxyRes.ok) {
           icsText = await proxyRes.text();
+        } else {
+          const errJson = await proxyRes.json().catch(() => ({}));
+          proxyErrorMsg = errJson?.error || `HTTP ${proxyRes.status}`;
         }
       } catch {
-        // fallback below
+        // Fallback below when testing outside Vercel
       }
 
+      // 2. Fallback to AllOrigins CORS proxy if /api/sync-rota is not reachable
       if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
-        const directRes = await fetch(targetUrl);
-        if (directRes.ok) {
-          icsText = await directRes.text();
+        try {
+          const corsRes = await fetch(
+            `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`
+          );
+          if (corsRes.ok) {
+            icsText = await corsRes.text();
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 3. Direct fetch fallback
+      if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
+        try {
+          const directRes = await fetch(targetUrl);
+          if (directRes.ok) {
+            icsText = await directRes.text();
+          }
+        } catch {
+          // ignore
         }
       }
 
       if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
         if (!silent) {
           showToast(
-            'Could not fetch .ics feed from URL. Check sharing settings or upload the .ics file.',
+            proxyErrorMsg ||
+              'Could not read calendar feed. Make sure you pasted the Secret/Public iCal (.ics) address from Google Calendar or Connecteam.',
             'error'
           );
         }
@@ -932,7 +965,7 @@ export default function App() {
     } catch (err) {
       if (!silent) {
         console.warn('Rota sync failed:', err?.message || err);
-        showToast('Could not sync rota URL.', 'error');
+        showToast(`Rota sync failed: ${err?.message || 'Network error'}`, 'error');
       }
     }
   };
