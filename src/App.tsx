@@ -41,12 +41,13 @@ import {
   Bell,
   Fingerprint,
   KeyRound,
+  CreditCard,
+  Banknote,
 } from 'lucide-react';
 import { initializeApp, getApps } from 'firebase/app';
 import {
   getAuth,
   signInAnonymously,
-  onAuthStateChanged,
 } from 'firebase/auth';
 import {
   getFirestore,
@@ -56,14 +57,12 @@ import {
   updateDoc,
   deleteDoc,
   onSnapshot,
-  query,
   getDocs,
 } from 'firebase/firestore';
 
 // ============================================================================
 // 1. FIREBASE & LOCAL STORAGE CONFIGURATION
 // ============================================================================
-// Note: Vite statically replaces literal `import.meta.env.VITE_*` expressions at build time.
 const getViteEnv = () => {
   try {
     return import.meta.env || {};
@@ -146,7 +145,7 @@ const saveLocal = (key, value) => {
 };
 
 // ============================================================================
-// 3. DATE, TIME, ICS PARSER, ICS EXPORT & SLOT AVAILABILITY ENGINE
+// 2. POSTCODE AREAS, TRAVEL TIME & DVSA SYLLABUS CONSTANTS
 // ============================================================================
 const POSTCODE_AREAS = [
   { code: 'PO19', label: 'PO19 — Chichester City Centre / North / West' },
@@ -263,25 +262,26 @@ const PROGRESS_LEVELS = [
 const DEFAULT_TERMS_TEXT = `LEARN TO PASS WITH US — PUPIL TERMS & CONDITIONS
 
 1. Driving Licence & Eyesight Requirements
-• You must hold a valid UK Provisional (or Full) Driving Licence and bring your physical photocard to your first lesson.
-• You must be able to read a standard UK number plate from 20 metres (with glasses or contact lenses if worn).
+- You must hold a valid UK Provisional (or Full) Driving Licence and bring your physical photocard to your first lesson.
+- You must be able to read a standard UK number plate from 20 metres (with glasses or contact lenses if worn).
 
 2. Lesson Bookings, Punctuality & 48-Hour Cancellation Policy
-• Lessons may be booked directly via the portal subject to instructor availability and a maximum 30-minute travel radius between consecutive lessons.
-• A minimum of 48 hours' notice is required to cancel or reschedule a lesson without charge.
-• Any lesson cancelled with less than 48 hours' notice remains chargeable in full. If the lesson was paid online at booking, the fee is retained. If the lesson was not paid online at booking, it is assumed the lesson was to be paid by cash—in which case payment for the cancelled lesson will be expected at the start of your next lesson alongside that lesson's fee (effectively paying for 2 lessons).
-• Your instructor will wait up to 15 minutes from the scheduled start time before marking the lesson as a late cancellation.
+- Lessons may be booked directly via the portal subject to instructor availability and a maximum 30-minute travel radius between consecutive lessons.
+- A minimum of 48 hours' notice is required to cancel or reschedule a lesson without charge.
+- Any lesson cancelled with less than 48 hours' notice remains chargeable in full.
+- Your instructor will wait up to 15 minutes from the scheduled start time before marking the lesson as a late cancellation.
 
-3. Payments & Block Bookings
-• Pupils may choose to pay online by card/Apple Pay/Google Pay at the time of booking, or pay by cash at the start of the lesson.
-• Any lesson not paid online at the time of booking is assumed to be paid by cash at the start of the lesson.
-• Block booking hours remain valid for 6 months from the date of purchase.
+3. Payments & Cash Lesson Policy
+- Lessons may be paid online at the time of booking (Card / Apple Pay / Google Pay) or paid in cash at the start of the lesson.
+- If a lesson is not paid online at the time of booking, it is assumed the lesson will be paid by cash at the start of the lesson.
+- If a cash lesson is cancelled within 48 hours of its scheduled start time, payment for that cancelled lesson will be expected at the start of your next lesson alongside that lesson's fee (effectively paying for 2 lessons).
+- Block booking hours remain valid for 6 months from the date of purchase.
 
 4. Practical Driving Test Use of School Car
-• Use of the tuition vehicle for a DVSA Practical Driving Test is subject to the instructor confirming you have reached a safe, test-ready standard and prior diary approval.
+- Use of the tuition vehicle for a DVSA Practical Driving Test is subject to the instructor confirming you have reached a safe, test-ready standard and prior diary approval.
 
 5. Personal Data & Privacy
-• Your contact details, address, and driving licence information are stored securely solely for lesson scheduling, DVSA progress tracking, and legal compliance.`;
+- Your contact details, address, and driving licence information are stored securely solely for lesson scheduling, DVSA progress tracking, and legal compliance.`;
 
 const DEFAULT_SCHOOL_SETTINGS = {
   schoolName: 'Learn To Pass With Us',
@@ -293,21 +293,21 @@ const DEFAULT_SCHOOL_SETTINGS = {
   rate1_5hr: 57,
   rate2hr: 76,
   rateBlock10: 360,
+  stripePaymentLink1hr: '',
+  stripePaymentLink1_5hr: '',
+  stripePaymentLink2hr: '',
+  stripePaymentLinkBlock10: '',
   rotaUrl: '',
   googleCalendarId: '40fm8ke545of3e7e6583opmnj5sr2qbu@import.calendar.google.com',
   emailjsServiceId: '',
   emailjsTemplateId: '',
   emailjsPublicKey: '',
   emailjsServices: [],
-  stripePaymentLink1hr: '',
-  stripePaymentLink1_5hr: '',
-  stripePaymentLink2hr: '',
-  stripePaymentLinkBlock10: '',
   termsAndConditions: DEFAULT_TERMS_TEXT,
 };
 
 // ============================================================================
-// 3. DATE, TIME, ICS PARSER & SLOT AVAILABILITY ENGINE
+// 3. DATE, TIME, ICS PARSER, ICS EXPORT & SLOT AVAILABILITY ENGINE
 // ============================================================================
 const pad2 = (n) => String(n).padStart(2, '0');
 
@@ -375,6 +375,15 @@ const minutesToTime = (mins) => {
   const h = Math.floor(clamped / 60);
   const m = clamped % 60;
   return `${pad2(h)}:${pad2(m)}`;
+};
+
+const getHoursUntilLesson = (lesson) => {
+  const dateStr = normalizeDateStr(lesson?.date);
+  if (!dateStr) return 999;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const [hh, mm] = String(lesson?.startTime || '09:00').split(':').map(Number);
+  const startDt = new Date(y, (m || 1) - 1, d || 1, hh || 0, mm || 0, 0);
+  return (startDt.getTime() - Date.now()) / (1000 * 60 * 60);
 };
 
 const downloadLessonIcs = (lesson, action = 'PUBLISH') => {
@@ -556,9 +565,9 @@ const computeSlotAvailability = ({
     });
   });
 
-  // 2. Manual instructor unavailability blocks (1 hour before and 1 hour after timed appointments)
+  // 2. Manual instructor unavailability blocks (1 hour before & 1 hour after timed appointments)
   unavailability
-    .filter((u) => normalizeDateStr(u.date) === targetDate)
+    .filter((u) => u && normalizeDateStr(u.date) === targetDate)
     .forEach((u) => {
       const startWithBuffer = u.allDay
         ? 0
@@ -580,6 +589,7 @@ const computeSlotAvailability = ({
   rotaEvents
     .filter(
       (r) =>
+        r &&
         normalizeDateStr(r.date) === targetDate &&
         !/\brest\s*day\b/i.test(String(r.title || ''))
     )
@@ -691,15 +701,6 @@ const calculateLessonPrice = (lesson, rates) => {
   return Number(((mins / 60) * rates.rate1hr).toFixed(2));
 };
 
-const getHoursUntilLesson = (lesson) => {
-  const dateStr = normalizeDateStr(lesson?.date);
-  if (!dateStr) return 999;
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const [hh, mm] = String(lesson?.startTime || '09:00').split(':').map(Number);
-  const startDt = new Date(y, (m || 1) - 1, d, hh || 0, mm || 0);
-  return (startDt.getTime() - Date.now()) / (1000 * 60 * 60);
-};
-
 const generateUniquePupilPin = (existingAccounts = []) => {
   const usedPins = new Set(
     existingAccounts.map((a) => String(a.pupilPin || '')).filter(Boolean)
@@ -730,7 +731,7 @@ const base64ToBuffer = (b64) => {
 };
 
 // ============================================================================
-// 4. REUSABLE MINI CALENDAR DATE PICKER & TERMS SPLASH MODAL
+// 4. REUSABLE MINI CALENDAR DATE PICKER & 3-STEP PUPIL ONBOARDING MODAL
 // ============================================================================
 function CalendarDateInput({
   value,
@@ -772,7 +773,7 @@ function CalendarDateInput({
 
   const year = viewMonth.getFullYear();
   const month = viewMonth.getMonth();
-  const firstDayWeekday = (new Date(year, month, 1).getDay() + 6) % 7; // Mon=0
+  const firstDayWeekday = (new Date(year, month, 1).getDay() + 6) % 7;
   const daysInMonth = new Date(year, month + 1, 0).getDate();
 
   const cells = [];
@@ -861,53 +862,266 @@ function CalendarDateInput({
   );
 }
 
-function TermsSplashModal({ termsText, pupilName, onAccept }) {
-  const [checked, setChecked] = useState(false);
+function PupilOnboardingModal({
+  termsText,
+  pupil,
+  onCompleteOnboarding,
+}) {
+  const [step, setStep] = useState(1); // 1: Licence Details, 2: DVSA Check Code, 3: Terms & Conditions
+  const [licenceNumber, setLicenceNumber] = useState(pupil?.licenceNumber || '');
+  const [licenceExpiry, setLicenceExpiry] = useState(pupil?.licenceExpiry || '');
+  const [glassesRequired, setGlassesRequired] = useState(Boolean(pupil?.glassesRequired));
+  const [dvlaCheckCode, setDvlaCheckCode] = useState(pupil?.dvlaCheckCode || '');
+  const [termsChecked, setTermsChecked] = useState(false);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-white rounded-3xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
-        <div className="bg-gradient-to-r from-blue-700 to-indigo-700 px-6 py-5 text-white">
-          <div className="flex items-center gap-2 text-blue-200 text-xs font-bold uppercase tracking-wider mb-1">
-            <ShieldCheck className="w-4 h-4" /> Welcome to Learn To Pass With Us
-          </div>
-          <h2 className="text-xl font-extrabold">Pupil Terms & Conditions</h2>
-          <p className="text-sm text-blue-100 mt-0.5">
-            Hi {pupilName}, please review and accept our driving school terms before booking lessons.
-          </p>
-        </div>
-
-        <div className="p-6 overflow-y-auto flex-1 bg-slate-50">
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 text-sm text-slate-700 whitespace-pre-wrap leading-relaxed shadow-inner">
-            {termsText || DEFAULT_TERMS_TEXT}
-          </div>
-        </div>
-
-        <div className="p-6 bg-white border-t border-slate-200 space-y-4">
-          <label className="flex items-start gap-3 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={checked}
-              onChange={(e) => setChecked(e.target.checked)}
-              className="mt-1 w-5 h-5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-            />
-            <span className="text-sm font-medium text-slate-700">
-              I have read, understood, and agree to the <strong>Learn To Pass With Us</strong> Pupil Terms & Conditions.
+    <div className="fixed inset-0 z-50 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="bg-white text-slate-900 rounded-3xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh]">
+        {/* Header & Step Progress Indicator */}
+        <div className="bg-gradient-to-r from-blue-700 to-indigo-700 px-6 py-5 text-white space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-blue-200 text-xs font-bold uppercase tracking-wider">
+              <ShieldCheck className="w-4 h-4" /> Welcome to Learn To Pass With Us
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full bg-white/15 text-xs font-bold">
+              Step {step} of 3
             </span>
-          </label>
+          </div>
 
-          <button
-            type="button"
-            disabled={!checked}
-            onClick={onAccept}
-            className={`w-full py-3.5 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2 ${
-              checked
-                ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-blue-600/20'
-                : 'bg-slate-200 text-slate-400 cursor-not-allowed'
-            }`}
-          >
-            <CheckCircle2 className="w-5 h-5" /> Accept & Continue to Pupil Portal
-          </button>
+          <div>
+            <h2 className="text-xl font-extrabold">
+              {step === 1 && 'Step 1: Your UK Driving Licence Details'}
+              {step === 2 && 'Step 2: Generate Your DVSA Licence Check Code'}
+              {step === 3 && 'Step 3: Pupil Terms & Conditions'}
+            </h2>
+            <p className="text-xs sm:text-sm text-blue-100 mt-0.5">
+              {step === 1 &&
+                `Hi ${pupil?.name || 'there'}, enter your provisional licence details so your instructor can verify your entitlement to drive.`}
+              {step === 2 &&
+                'Generate your 8-character DVSA share code on GOV.UK so your instructor can verify your licence status before your first lesson.'}
+              {step === 3 &&
+                'Please review and accept our driving school Terms & Conditions to unlock your lesson booking homepage.'}
+            </p>
+          </div>
+
+          {/* 3-Step Visual Progress Bar */}
+          <div className="grid grid-cols-3 gap-2 pt-1">
+            {[
+              { num: 1, title: '1. Licence' },
+              { num: 2, title: '2. DVSA Code' },
+              { num: 3, title: '3. Terms' },
+            ].map((s) => (
+              <div key={s.num} className="space-y-1">
+                <div
+                  className={`h-1.5 rounded-full transition-all ${
+                    step >= s.num ? 'bg-emerald-400' : 'bg-white/25'
+                  }`}
+                />
+                <div
+                  className={`text-[11px] font-bold ${
+                    step >= s.num ? 'text-white' : 'text-blue-200'
+                  }`}
+                >
+                  {s.title}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Step Body */}
+        <div className="p-6 overflow-y-auto flex-1 bg-white space-y-5">
+          {step === 1 && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    16-Character Driver Number
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={18}
+                    value={licenceNumber}
+                    onChange={(e) => setLicenceNumber(e.target.value.toUpperCase())}
+                    placeholder="e.g. SMITH901015S99AB"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono uppercase focus:border-blue-500 outline-none"
+                  />
+                  <span className="text-[11px] text-slate-500 mt-1 block">
+                    Found at section 5 on the front of your UK photocard licence.
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Photocard Expiry Date (Section 4b)
+                  </label>
+                  <CalendarDateInput
+                    value={licenceExpiry}
+                    onChange={setLicenceExpiry}
+                    placeholder="Select expiry date"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-3 p-3.5 rounded-2xl border border-slate-200 bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={glassesRequired}
+                  onChange={(e) => setGlassesRequired(e.target.checked)}
+                  className="w-4 h-4 rounded text-blue-600"
+                />
+                <span className="text-xs sm:text-sm font-semibold text-slate-800">
+                  I wear glasses or contact lenses to read a number plate at 20 metres
+                </span>
+              </label>
+
+              <div className="rounded-xl bg-blue-50 border border-blue-200 p-3.5 text-xs text-blue-900">
+                <strong>Still waiting for your provisional licence card to arrive?</strong> You can skip this step for now and add your licence number later in <strong>Settings</strong>.
+              </div>
+            </div>
+          )}
+
+          {step === 2 && (
+            <div className="space-y-4">
+              <div className="rounded-2xl border border-blue-200 bg-blue-50/70 p-4 space-y-3">
+                <div className="text-sm font-extrabold text-blue-950">
+                  How to get your free DVSA Check Code (takes 60 seconds):
+                </div>
+                <ol className="list-decimal ml-4 space-y-1 text-xs text-blue-900">
+                  <li>Tap the button below to open the official GOV.UK licence service.</li>
+                  <li>
+                    Enter your <strong>Driving Licence Number</strong>,{' '}
+                    <strong>National Insurance Number</strong>, and{' '}
+                    <strong>Postcode</strong>.
+                  </li>
+                  <li>
+                    Select <strong>“Get your check code”</strong> and paste the 8-character code below.
+                  </li>
+                </ol>
+                <a
+                  href="https://www.gov.uk/view-driving-licence"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm transition"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Open GOV.UK View Driving Licence</span>
+                </a>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  8-Character DVSA Check Code
+                </label>
+                <input
+                  type="text"
+                  maxLength={12}
+                  value={dvlaCheckCode}
+                  onChange={(e) => setDvlaCheckCode(e.target.value)}
+                  placeholder="e.g. aB3dE5gH"
+                  className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-base font-mono tracking-wider focus:border-blue-500 outline-none"
+                />
+                <span className="text-[11px] text-slate-500 mt-1 block">
+                  Check codes are case-sensitive and valid for 21 days. Your code will be sent straight to your instructor’s inbox when you complete setup.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="space-y-4">
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-xs sm:text-sm text-slate-700 whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto">
+                {termsText || DEFAULT_TERMS_TEXT}
+              </div>
+
+              <label className="flex items-start gap-3 p-3.5 rounded-2xl border border-slate-200 bg-white cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={termsChecked}
+                  onChange={(e) => setTermsChecked(e.target.checked)}
+                  className="mt-0.5 w-5 h-5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <span className="text-xs sm:text-sm font-semibold text-slate-800">
+                  I have read, understood, and agree to the <strong>Learn To Pass With Us</strong> Pupil Terms & Conditions (including the 48-hour late cancellation & cash payment policy).
+                </span>
+              </label>
+            </div>
+          )}
+        </div>
+
+        {/* Footer Controls */}
+        <div className="p-5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          {step > 1 ? (
+            <button
+              type="button"
+              onClick={() => setStep((s) => s - 1)}
+              className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold"
+            >
+              ← Back
+            </button>
+          ) : (
+            <div />
+          )}
+
+          {step === 1 && (
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setStep(2)}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-600 text-xs font-bold"
+              >
+                Skip for Now
+              </button>
+              <button
+                type="button"
+                onClick={() => setStep(2)}
+                className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm"
+              >
+                Save & Next: DVSA Code →
+              </button>
+            </div>
+          )}
+
+          {step === 2 && (
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setStep(3)}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-600 text-xs font-bold"
+              >
+                Skip for Now
+              </button>
+              <button
+                type="button"
+                onClick={() => setStep(3)}
+                className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm"
+              >
+                Next: Terms & Conditions →
+              </button>
+            </div>
+          )}
+
+          {step === 3 && (
+            <button
+              type="button"
+              disabled={!termsChecked}
+              onClick={() =>
+                onCompleteOnboarding({
+                  licenceNumber: licenceNumber.trim().toUpperCase(),
+                  licenceExpiry,
+                  glassesRequired,
+                  dvlaCheckCode: dvlaCheckCode.trim(),
+                })
+              }
+              className={`px-6 py-3 rounded-xl font-extrabold text-xs sm:text-sm transition flex items-center gap-2 ${
+                termsChecked
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-lg shadow-emerald-600/20'
+                  : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4" /> Agree & Go to Lesson Booking →
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -944,7 +1158,7 @@ export default function App() {
   const [justSignedUpUserId, setJustSignedUpUserId] = useState(null);
 
   // Auth screen state
-  const [authMode, setAuthMode] = useState('login'); // 'login' | 'pin' | 'register' | 'forgot'
+  const [authMode, setAuthMode] = useState('login');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [pinInput, setPinInput] = useState('');
@@ -1532,14 +1746,43 @@ export default function App() {
     setActiveTab('dashboard');
   };
 
-  const handleAcceptTerms = async () => {
+  const handleCompleteOnboarding = async ({
+    licenceNumber = '',
+    licenceExpiry = '',
+    glassesRequired = false,
+    dvlaCheckCode = '',
+  } = {}) => {
     if (!currentUser) return;
     await persistAccountUpdate(currentUser.id, {
+      licenceNumber,
+      licenceExpiry,
+      glassesRequired: Boolean(glassesRequired),
+      dvlaCheckCode,
       termsAccepted: true,
       termsAcceptedAt: new Date().toISOString(),
     });
+
+    if (licenceNumber || dvlaCheckCode) {
+      const instructor = accounts.find((a) => a.role === 'instructor');
+      if (instructor) {
+        await handleSendMessage({
+          fromId: currentUser.id,
+          fromName: currentUser.name,
+          toId: instructor.id,
+          text: `🪪 New Pupil Onboarding Licence Details from ${currentUser.name}:\n• Driver Number: ${
+            licenceNumber || 'Not entered'
+          }\n• Expiry Date: ${
+            licenceExpiry ? formatDisplayDate(licenceExpiry) : 'Not entered'
+          }\n• DVLA Check Code: ${
+            dvlaCheckCode || 'Not entered'
+          }\n• Glasses/Lenses: ${glassesRequired ? 'Yes' : 'No'}`,
+        });
+      }
+    }
+
     setJustSignedUpUserId(null);
-    showToast('Terms & Conditions accepted. Welcome!');
+    setActiveTab('dashboard');
+    showToast('Setup complete! You can now book your driving lessons below.');
   };
 
   // Instant lesson booking (single, repeat, or 10-lesson block) with Online vs Cash choice
@@ -1548,20 +1791,20 @@ export default function App() {
     if (items.length === 0) return;
 
     const pupil = accounts.find((a) => a.id === items[0].pupilId) || currentUser;
-    const pupilRates = getPupilEffectiveRates(pupil || {}, schoolSettings);
+    const pupilRates = getPupilEffectiveRates(pupil, schoolSettings);
     let totalAddedHours = 0;
-    let totalAmount = 0;
+    let totalPricePounds = 0;
     const createdLessons = [];
 
     for (const item of items) {
       const lessonId = `les_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const durMins = Number(item.durationMinutes) || 60;
+      totalAddedHours += durMins / 60;
       const itemPrice = calculateLessonPrice(
         { durationMinutes: durMins, isBlock10: Boolean(item.isBlock10) },
         pupilRates
       );
-      totalAddedHours += durMins / 60;
-      totalAmount += itemPrice;
+      totalPricePounds += itemPrice;
 
       const newLesson = {
         id: lessonId,
@@ -1570,14 +1813,14 @@ export default function App() {
         date: normalizeDateStr(item.date),
         startTime: item.startTime,
         durationMinutes: durMins,
-        price: itemPrice,
-        paymentMethod: paymentMethod === 'online' ? 'online' : 'cash',
-        paymentStatus: paymentMethod === 'online' ? 'pending_online' : 'cash_due',
         pickupAddress: item.pickupAddress || pupil?.address || 'Home Address',
         pickupArea: item.pickupArea || pupil?.postcodeArea || 'PO19',
         dropoffAddress: item.dropoffAddress || pupil?.address || 'Home Address',
         dropoffArea: item.dropoffArea || pupil?.postcodeArea || 'PO19',
         isBlock10: Boolean(item.isBlock10),
+        price: itemPrice,
+        paymentMethod: paymentMethod === 'online' ? 'online' : 'cash',
+        paymentStatus: 'cash_due',
         status: 'confirmed',
         delivered: false,
         instructorNote: '',
@@ -1599,55 +1842,49 @@ export default function App() {
     }
 
     if (paymentMethod === 'online') {
-      const lessonIdsCsv = createdLessons.map((l) => l.id).join(',');
+      const isBlock = Boolean(items[0].isBlock10);
+      const dur = Number(items[0].durationMinutes) || 60;
+      const staticLink = isBlock
+        ? schoolSettings.stripePaymentLinkBlock10
+        : dur === 90
+        ? schoolSettings.stripePaymentLink1_5hr
+        : dur === 120
+        ? schoolSettings.stripePaymentLink2hr
+        : schoolSettings.stripePaymentLink1hr;
+
       try {
         const res = await fetch('/api/create-checkout-session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            lessonIds: lessonIdsCsv,
+            lessonIds: createdLessons.map((l) => l.id).join(','),
             pupilName: pupil?.name || 'Pupil',
             pupilEmail: pupil?.email || '',
             description:
-              createdLessons.length === 1
-                ? `Driving Lesson (${createdLessons[0].durationMinutes} mins) — ${formatDisplayDate(
-                    createdLessons[0].date
-                  )} at ${createdLessons[0].startTime}`
-                : `${createdLessons.length} Driving Lessons — Learn To Pass With Us`,
-            amountPence: Math.round(totalAmount * 100),
+              createdLessons.length > 1
+                ? `${createdLessons.length} Driving Lessons (${pupil?.name || 'Pupil'})`
+                : `Driving Lesson (${dur} mins) — ${formatDisplayDate(items[0].date)} at ${items[0].startTime}`,
+            amountPence: Math.round(totalPricePounds * 100),
             originUrl: window.location.origin,
           }),
         });
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.url) {
-            window.location.href = data.url;
-            return;
-          }
+        const data = await res.json();
+        if (res.ok && data?.url) {
+          window.location.href = data.url;
+          return;
         }
       } catch (err) {
-        console.warn('Stripe API checkout session unavailable, checking fallback Payment Links:', err);
+        console.warn('Stripe Checkout API unavailable, checking static Payment Link:', err);
       }
 
-      // Fallback to static Stripe Payment Links configured in Instructor Settings if API key isn't set yet
-      const isBlock = Boolean(items[0]?.isBlock10);
-      const dur = Number(items[0]?.durationMinutes) || 60;
-      const fallbackLink = isBlock
-        ? schoolSettings.stripePaymentLinkBlock10
-        : dur === 120
-        ? schoolSettings.stripePaymentLink2hr
-        : dur === 90
-        ? schoolSettings.stripePaymentLink1_5hr
-        : schoolSettings.stripePaymentLink1hr;
-
-      if (fallbackLink && createdLessons.length === 1) {
-        window.open(fallbackLink, '_blank', 'noopener,noreferrer');
-        showToast('Lesson booked! Complete your payment in the Stripe tab that opened.');
+      if (staticLink) {
+        window.open(staticLink, '_blank', 'noopener,noreferrer');
+        showToast('Lesson reserved! Complete your online payment in the opened Stripe tab.');
         return;
       }
 
       showToast(
-        'Stripe checkout is not yet active—your slot is reserved as Cash Due on Lesson until Stripe is connected.',
+        'Lesson booked! Stripe Checkout is not active in this preview—set STRIPE_SECRET_KEY in Vercel or pay cash at your lesson.',
         'error'
       );
       return;
@@ -1655,13 +1892,22 @@ export default function App() {
 
     showToast(
       items.length === 1
-        ? `Lesson booked (Pay Cash on Lesson) for ${formatDisplayDate(items[0].date)} at ${items[0].startTime}!`
-        : `${items.length} lessons booked (Pay Cash on Lesson)!`
+        ? `Lesson booked for ${formatDisplayDate(items[0].date)} at ${items[0].startTime} (Cash due at start of lesson).`
+        : `${items.length} lessons booked (Cash due at the start of each lesson).`
     );
   };
 
   // Custom slot request when no standard slot is available
-  const handleRequestCustomSlot = async ({ date, startTime, durationMinutes, pickupAddress, pickupArea, dropoffAddress, dropoffArea, note }) => {
+  const handleRequestCustomSlot = async ({
+    date,
+    startTime,
+    durationMinutes,
+    pickupAddress,
+    pickupArea,
+    dropoffAddress,
+    dropoffArea,
+    note,
+  }) => {
     if (!currentUser) return;
     const lessonId = `les_req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const newLesson = {
@@ -1675,6 +1921,8 @@ export default function App() {
       pickupArea: pickupArea || currentUser.postcodeArea || 'PO19',
       dropoffAddress: dropoffAddress || currentUser.address || 'Home Address',
       dropoffArea: dropoffArea || currentUser.postcodeArea || 'PO19',
+      paymentMethod: 'cash',
+      paymentStatus: 'cash_due',
       isCustomSlotRequest: true,
       requestNote: note || '',
       status: 'pending',
@@ -1721,30 +1969,28 @@ export default function App() {
   };
 
   const handleCancelLesson = async (lesson, cancelledByRole = 'pupil') => {
-    const hoursUntil = getHoursUntilLesson(lesson);
-    const isLateCancellation = cancelledByRole === 'pupil' && hoursUntil < 48;
     const pupil = accounts.find((a) => a.id === lesson.pupilId);
     const pupilRates = getPupilEffectiveRates(pupil || {}, schoolSettings);
-    const feeAmount =
-      lesson.price !== undefined && lesson.price !== null
-        ? Number(lesson.price)
-        : calculateLessonPrice(lesson, pupilRates);
+    const lessonPrice = Number(lesson.price ?? calculateLessonPrice(lesson, pupilRates));
+    const hoursUntil = getHoursUntilLesson(lesson);
+    const isWithin48Hrs = cancelledByRole === 'pupil' && hoursUntil < 48;
 
-    const wasPaidOnline = lesson.paymentStatus === 'paid_online';
-    const nextPaymentStatus = isLateCancellation
-      ? wasPaidOnline
-        ? 'late_cancel_paid_retained'
-        : 'late_cancel_cash_owed'
-      : wasPaidOnline
-      ? 'refund_or_credit_due'
-      : 'cancelled_no_fee';
+    let nextPaymentStatus = lesson.paymentStatus || 'cash_due';
+    if (isWithin48Hrs) {
+      nextPaymentStatus =
+        lesson.paymentStatus === 'paid_online' || lesson.paymentStatus === 'paid_cash'
+          ? 'late_cancel_retained'
+          : 'late_cancel_cash_owed';
+    } else if (lesson.paymentStatus === 'cash_due') {
+      nextPaymentStatus = 'cancelled_no_fee';
+    }
 
     const cancelUpdates = {
       status: 'cancelled',
       cancelledBy: cancelledByRole,
       cancelledAt: new Date().toISOString(),
-      lateCancellation: isLateCancellation,
-      lateCancellationFee: isLateCancellation ? feeAmount : 0,
+      lateCancellation: isWithin48Hrs,
+      lateCancellationFee: isWithin48Hrs ? lessonPrice : 0,
       paymentStatus: nextPaymentStatus,
     };
 
@@ -1764,34 +2010,38 @@ export default function App() {
         hoursBooked: nextBooked,
         hoursCancelled: nextCancelled,
       });
+
+      if (isWithin48Hrs && nextPaymentStatus === 'late_cancel_cash_owed') {
+        const instructor = accounts.find((a) => a.role === 'instructor');
+        if (instructor) {
+          await handleSendMessage({
+            fromId: pupil.id,
+            fromName: pupil.name,
+            toId: instructor.id,
+            text: `⚠️ Late Cancellation (<48 hrs): ${pupil.name} cancelled their cash lesson on ${formatDisplayDate(
+              lesson.date
+            )} at ${lesson.startTime}. £${lessonPrice.toFixed(
+              2
+            )} is due at the start of their next lesson alongside that lesson's fee.`,
+          });
+        }
+      }
     }
 
-    if (isLateCancellation) {
-      const instructor = accounts.find((a) => a.role === 'instructor');
-      if (instructor && pupil) {
-        await handleSendMessage({
-          fromId: pupil.id,
-          fromName: pupil.name,
-          toId: instructor.id,
-          text: `⚠️ Late Cancellation (< 48 hrs): ${pupil.name} cancelled their lesson on ${formatDisplayDate(
-            lesson.date
-          )} at ${lesson.startTime} (£${feeAmount.toFixed(2)}). ${
-            wasPaidOnline
-              ? 'Already paid online (fee retained).'
-              : 'Booked as cash—payment for this cancelled lesson is due at the start of their next lesson (2 lessons total).'
-          }`,
-        });
-      }
+    if (isWithin48Hrs && nextPaymentStatus === 'late_cancel_cash_owed') {
       showToast(
-        wasPaidOnline
-          ? 'Lesson cancelled within 48 hours. Your online payment has been retained per our Terms & Conditions.'
-          : `Lesson cancelled within 48 hours. £${feeAmount.toFixed(
-              2
-            )} is due in cash at the start of your next lesson (effectively 2 lessons).`,
+        `Cancelled within 48 hrs: £${lessonPrice.toFixed(
+          2
+        )} will be due at the start of your next lesson (effectively 2 lessons).`,
+        'error'
+      );
+    } else if (isWithin48Hrs && nextPaymentStatus === 'late_cancel_retained') {
+      showToast(
+        'Cancelled within 48 hrs: Your online payment has been retained per the 48-hour cancellation policy.',
         'error'
       );
     } else {
-      showToast('Lesson cancelled (more than 48 hours’ notice) and slot reopened.');
+      showToast('Lesson cancelled and slot reopened.');
     }
   };
 
@@ -1801,7 +2051,7 @@ export default function App() {
       paidAt:
         newPaymentStatus === 'paid_cash' || newPaymentStatus === 'paid_online'
           ? new Date().toISOString()
-          : null,
+          : lesson.paidAt || '',
     };
     if (hasRealFirebaseConfig && dbInstance) {
       await updateDoc(doc(dbInstance, 'lessons', lesson.id), updates);
@@ -1810,7 +2060,11 @@ export default function App() {
         prev.map((l) => (l.id === lesson.id ? { ...l, ...updates } : l))
       );
     }
-    showToast('Lesson payment status updated!');
+    showToast(
+      newPaymentStatus === 'waived'
+        ? 'Late cancellation fee waived.'
+        : 'Lesson payment marked as paid!'
+    );
   };
 
   const handleMarkLessonDelivered = async (lesson, noteText = '') => {
@@ -2158,7 +2412,7 @@ export default function App() {
   }, [isInstructor, schoolSettings.rotaUrl]);
 
   // ============================================================================
-  // 6. AUTHENTICATION SCREEN (NO DEMO ACCOUNTS)
+  // 6. AUTHENTICATION SCREEN
   // ============================================================================
   if (!currentUser) {
     return (
@@ -2640,7 +2894,7 @@ export default function App() {
   // ============================================================================
   // 7. AUTHENTICATED PORTAL SHELL
   // ============================================================================
-  const showTermsSplash =
+  const showPupilOnboarding =
     !isInstructor && justSignedUpUserId === currentUser.id && !currentUser.termsAccepted;
 
   const navItems = isInstructor
@@ -2662,11 +2916,11 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {showTermsSplash && (
-        <TermsSplashModal
+      {showPupilOnboarding && (
+        <PupilOnboardingModal
           termsText={schoolSettings.termsAndConditions}
-          pupilName={currentUser.name}
-          onAccept={handleAcceptTerms}
+          pupil={currentUser}
+          onCompleteOnboarding={handleCompleteOnboarding}
         />
       )}
 
@@ -2839,6 +3093,7 @@ export default function App() {
             currentUser={currentUser}
             accounts={accounts}
             onUpdateAccount={persistAccountUpdate}
+            onSaveTestsAndAutoBook={handleSaveTestsAndAutoBook}
             showToast={showToast}
           />
         )}
@@ -2857,10 +3112,10 @@ export default function App() {
           <AccountAndCalendarSettingsView
             isInstructor={isInstructor}
             currentUser={currentUser}
-            accounts={accounts || []}
-            settings={{ ...DEFAULT_SCHOOL_SETTINGS, ...(schoolSettings || {}) }}
-            unavailability={unavailability || []}
-            rotaEvents={rotaEvents || []}
+            accounts={accounts}
+            settings={schoolSettings}
+            unavailability={unavailability}
+            rotaEvents={rotaEvents}
             savedBiometric={savedBiometric}
             onRegisterBiometric={() => handleRegisterBiometric(currentUser)}
             onRemoveBiometric={() => {
@@ -2904,7 +3159,7 @@ export default function App() {
               }
               showToast(
                 createdItems.length === 1
-                  ? 'Diary unavailability added.'
+                  ? 'Diary unavailability added (+1hr pre/post buffer applied).'
                   : `Blocked out ${createdItems.length} days in your diary.`
               );
             }}
@@ -3009,51 +3264,47 @@ function InstructorDashboardView({
         </div>
       </div>
 
-      {/* Outstanding <48hr Late Cancellation Cash Fees Alert */}
+      {/* Unpaid <48hr Late Cancellation Cash Fees Owed */}
       {unpaidLateFees.length > 0 && (
         <div className="bg-red-50 rounded-2xl border border-red-200 p-5 space-y-3">
           <div className="flex items-center gap-2 text-red-900 font-extrabold text-base">
-            <DollarSign className="w-5 h-5 text-red-600" />
-            <span>
-              Unpaid Late Cancellation Fees Due at Next Lesson ({unpaidLateFees.length})
-            </span>
+            <AlertCircle className="w-5 h-5 text-red-600" />
+            <span>Late Cancellation Fees Due at Next Lesson ({unpaidLateFees.length})</span>
           </div>
           <div className="space-y-2.5">
             {unpaidLateFees.map((feeLesson) => {
-              const pupilObj = accounts.find((a) => a.id === feeLesson.pupilId);
-              const rates = getPupilEffectiveRates(pupilObj || {}, settings);
-              const amt = Number(
-                feeLesson.lateCancellationFee ?? calculateLessonPrice(feeLesson, rates)
+              const pupilObj = accounts.find((a) => a.id === feeLesson.pupilId) || {};
+              const feeAmt = Number(
+                feeLesson.lateCancellationFee ??
+                  calculateLessonPrice(
+                    feeLesson,
+                    getPupilEffectiveRates(pupilObj, settings)
+                  )
               );
               return (
                 <div
                   key={feeLesson.id}
-                  className="bg-white rounded-xl border border-red-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  className="bg-white rounded-xl border border-red-200 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
-                  <div>
-                    <div className="text-sm font-extrabold text-slate-900">
-                      {feeLesson.pupilName} — £{amt.toFixed(2)} Owed
-                    </div>
-                    <div className="text-xs text-slate-600">
-                      Cancelled &lt;48h before {formatDisplayDate(feeLesson.date)} at{' '}
-                      {feeLesson.startTime} ({feeLesson.durationMinutes} mins). Collect in cash at
-                      start of next lesson (2 lessons total).
-                    </div>
+                  <div className="text-xs">
+                    <span className="font-extrabold text-slate-900 text-sm">
+                      {feeLesson.pupilName}
+                    </span>{' '}
+                    — Cancelled {formatDisplayDate(feeLesson.date)} ({feeLesson.startTime}) within 48 hrs •{' '}
+                    <strong className="text-red-700">£{feeAmt.toFixed(2)} Cash Due</strong>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => onUpdateLessonPaymentStatus(feeLesson, 'paid_cash')}
-                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                      className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
                     >
-                      Mark Cash Collected
+                      Mark Cash Paid
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        onUpdateLessonPaymentStatus(feeLesson, 'late_cancel_waived')
-                      }
-                      className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-bold"
+                      onClick={() => onUpdateLessonPaymentStatus(feeLesson, 'waived')}
+                      className="px-3 py-1.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-bold"
                     >
                       Waive Fee
                     </button>
@@ -3136,18 +3387,17 @@ function InstructorDashboardView({
         ) : (
           <div className="space-y-3">
             {upcomingBooked.map((lesson) => {
-              const pupilObj = accounts.find((a) => a.id === lesson.pupilId);
-              const pupilRates = getPupilEffectiveRates(pupilObj || {}, settings);
-              const lessonPrice =
-                lesson.price !== undefined
-                  ? Number(lesson.price)
-                  : calculateLessonPrice(lesson, pupilRates);
-              const pupilOwedLateCount = unpaidLateFees.filter(
-                (f) => f.pupilId === lesson.pupilId
-              ).length;
+              const pupilObj = accounts.find((a) => a.id === lesson.pupilId) || {};
+              const priceAmt = Number(
+                lesson.price ??
+                  calculateLessonPrice(
+                    lesson,
+                    getPupilEffectiveRates(pupilObj, settings)
+                  )
+              );
               const isPaid =
-                lesson.paymentStatus === 'paid_online' || lesson.paymentStatus === 'paid_cash';
-
+                lesson.paymentStatus === 'paid_online' ||
+                lesson.paymentStatus === 'paid_cash';
               return (
                 <div
                   key={lesson.id}
@@ -3159,8 +3409,7 @@ function InstructorDashboardView({
                         {lesson.pupilName}
                       </span>
                       <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
-                        {formatDisplayDate(lesson.date)} at {lesson.startTime} (
-                        {lesson.durationMinutes} mins)
+                        {formatDisplayDate(lesson.date)} at {lesson.startTime} ({lesson.durationMinutes} mins)
                       </span>
                       <span
                         className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${
@@ -3170,21 +3419,11 @@ function InstructorDashboardView({
                         }`}
                       >
                         {lesson.paymentStatus === 'paid_online'
-                          ? `Paid Online (£${lessonPrice.toFixed(2)})`
+                          ? `Paid Online (£${priceAmt.toFixed(2)})`
                           : lesson.paymentStatus === 'paid_cash'
-                          ? `Cash Paid (£${lessonPrice.toFixed(2)})`
-                          : `Cash Due on Lesson (£${lessonPrice.toFixed(2)})`}
+                          ? `Cash Paid (£${priceAmt.toFixed(2)})`
+                          : `Cash Due (£${priceAmt.toFixed(2)})`}
                       </span>
-                      {pupilOwedLateCount > 0 && (
-                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-red-100 text-red-800">
-                          + Late Cancel Fee Due (Collect 2 Lessons)
-                        </span>
-                      )}
-                      {lesson.isBlock10 && (
-                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700">
-                          10-Lesson Block
-                        </span>
-                      )}
                     </div>
                     <div className="text-xs text-slate-600">
                       <strong>Pick-up:</strong> {lesson.pickupAddress} ({lesson.pickupArea}) •{' '}
@@ -3193,6 +3432,15 @@ function InstructorDashboardView({
                   </div>
 
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    {!isPaid && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateLessonPaymentStatus(lesson, 'paid_cash')}
+                        className="px-3 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-bold whitespace-nowrap"
+                      >
+                        Mark Cash Paid
+                      </button>
+                    )}
                     <input
                       type="text"
                       value={noteDrafts[lesson.id] || ''}
@@ -3202,15 +3450,6 @@ function InstructorDashboardView({
                       placeholder="Optional lesson notes for pupil..."
                       className="px-3 py-2 rounded-xl border border-slate-300 text-xs outline-none focus:border-blue-500 min-w-[180px]"
                     />
-                    {!isPaid && (
-                      <button
-                        type="button"
-                        onClick={() => onUpdateLessonPaymentStatus(lesson, 'paid_cash')}
-                        className="px-3 py-2 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold whitespace-nowrap"
-                      >
-                        Mark Cash Paid
-                      </button>
-                    )}
                     <button
                       type="button"
                       onClick={() => onMarkLessonDelivered(lesson, noteDrafts[lesson.id] || '')}
@@ -3237,7 +3476,7 @@ function InstructorDashboardView({
 }
 
 // ============================================================================
-// 9. PUPIL LESSONS BOOKING DASHBOARD (SINGLE, REPEAT, 10-BLOCK, REQUEST SLOT)
+// 9. PUPIL LESSONS BOOKING DASHBOARD (ONLINE CARD VS CASH, 48HR CANCELLATION)
 // ============================================================================
 function PupilDashboardView({
   currentUser,
@@ -3252,8 +3491,8 @@ function PupilDashboardView({
   onCancelLesson,
   onGoToSettings,
 }) {
-  const [bookingMode, setBookingMode] = useState('single'); // 'single' | 'block10'
-  const [paymentChoice, setPaymentChoice] = useState('online'); // 'online' | 'cash'
+  const [bookingMode, setBookingMode] = useState('single');
+  const [paymentChoice, setPaymentChoice] = useState('online');
   const [selectedDate, setSelectedDate] = useState(getTodayDateStr());
   const [durationMinutes, setDurationMinutes] = useState(60);
   const [selectedTime, setSelectedTime] = useState('');
@@ -3445,43 +3684,55 @@ function PupilDashboardView({
 
   const rates = getPupilEffectiveRates(currentUser, settings);
 
-  const myUnpaidLateFees = useMemo(
+  const lateCancellationBalanceOwed = useMemo(
     () =>
-      lessons.filter(
-        (l) =>
-          l.pupilId === currentUser.id &&
-          l.status === 'cancelled' &&
-          l.paymentStatus === 'late_cancel_cash_owed'
+      Number(
+        lessons
+          .filter(
+            (l) =>
+              l.pupilId === currentUser.id &&
+              l.status === 'cancelled' &&
+              l.paymentStatus === 'late_cancel_cash_owed'
+          )
+          .reduce(
+            (sum, l) =>
+              sum + Number(l.lateCancellationFee ?? calculateLessonPrice(l, rates)),
+            0
+          )
+          .toFixed(2)
       ),
-    [lessons, currentUser.id]
+    [lessons, currentUser.id, rates]
   );
 
-  const myLateFeeBalance = Number(
-    myUnpaidLateFees
-      .reduce(
-        (sum, l) =>
-          sum + Number(l.lateCancellationFee ?? calculateLessonPrice(l, rates)),
-        0
+  const singleLessonPrice = calculateLessonPrice({ durationMinutes }, rates);
+  const validRepeatCount = repeatPreview.filter((o) => o.available).length;
+  const totalSingleOrRepeatPrice =
+    repeatIntervalWeeks > 0
+      ? Number((singleLessonPrice * validRepeatCount).toFixed(2))
+      : singleLessonPrice;
+
+  const cancelPromptIsWithin48Hrs = cancelPromptLesson
+    ? getHoursUntilLesson(cancelPromptLesson) < 48
+    : false;
+  const cancelPromptFee = cancelPromptLesson
+    ? Number(
+        cancelPromptLesson.price ?? calculateLessonPrice(cancelPromptLesson, rates)
       )
-      .toFixed(2)
-  );
+    : 0;
 
   return (
     <div className="space-y-6">
-      {/* Outstanding <48hr Late Cancellation Balance Banner */}
-      {myLateFeeBalance > 0 && (
+      {/* Outstanding <48hr Late Cancellation Balance Warning */}
+      {lateCancellationBalanceOwed > 0 && (
         <div className="bg-red-50 border border-red-200 rounded-2xl p-4 flex items-start gap-3">
           <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-          <div className="text-xs text-red-900 space-y-1">
-            <div className="text-sm font-extrabold">
-              Late Cancellation Balance Due: £{myLateFeeBalance.toFixed(2)}
+          <div className="text-xs text-red-900">
+            <div className="text-sm font-extrabold text-red-950">
+              Late Cancellation Balance Due at Next Lesson: £{lateCancellationBalanceOwed.toFixed(2)}
             </div>
-            <p>
-              You have {myUnpaidLateFees.length}{' '}
-              {myUnpaidLateFees.length === 1 ? 'lesson' : 'lessons'} cancelled within 48 hours
-              that had not been paid online. Per our Terms & Conditions, payment for the cancelled
-              lesson is expected in cash at the start of your next lesson alongside that lesson’s
-              fee (effectively paying for 2 lessons).
+            <p className="mt-0.5">
+              Per our Terms & Conditions, a cash lesson cancelled within 48 hours remains chargeable. Please bring{' '}
+              <strong>£{lateCancellationBalanceOwed.toFixed(2)}</strong> in addition to your next lesson’s fee (effectively paying for 2 lessons) at the start of your next lesson.
             </p>
           </div>
         </div>
@@ -3511,79 +3762,73 @@ function PupilDashboardView({
         </div>
       )}
 
-      {/* Cancel vs Reschedule Prompt Modal */}
-      {cancelPromptLesson && (() => {
-        const hrsLeft = getHoursUntilLesson(cancelPromptLesson);
-        const isWithin48Hrs = hrsLeft < 48;
-        const lessonFee = Number(
-          cancelPromptLesson.price ?? calculateLessonPrice(cancelPromptLesson, rates)
-        );
-        const wasPaidOnline = cancelPromptLesson.paymentStatus === 'paid_online';
+      {/* Cancel vs Reschedule Prompt Modal with <48hr Warning */}
+      {cancelPromptLesson && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <h3 className="text-lg font-extrabold text-slate-900">
+              Cancel or Reschedule Lesson?
+            </h3>
+            <p className="text-sm text-slate-600">
+              Would you like to <strong>reschedule</strong> your lesson on{' '}
+              <strong>{formatDisplayDate(cancelPromptLesson.date)}</strong> at{' '}
+              <strong>{cancelPromptLesson.startTime}</strong> to another date/time, or cancel it permanently?
+            </p>
 
-        return (
-          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-              <h3 className="text-lg font-extrabold text-slate-900">
-                Cancel or Reschedule Lesson?
-              </h3>
-              <p className="text-sm text-slate-600">
-                Would you like to <strong>reschedule</strong> your lesson on{' '}
-                <strong>{formatDisplayDate(cancelPromptLesson.date)}</strong> at{' '}
-                <strong>{cancelPromptLesson.startTime}</strong> to another date/time, or cancel it permanently?
-              </p>
-              {isWithin48Hrs && (
-                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
-                  <div className="font-extrabold">
-                    ⚠️ Less than 48 hours’ notice ({Math.max(0, Math.floor(hrsLeft))} hrs remaining)
-                  </div>
-                  <p>
-                    {wasPaidOnline
-                      ? `Because this lesson is within 48 hours, cancelling permanently forfeits your £${lessonFee.toFixed(
-                          2
-                        )} online payment.`
-                      : `Because this lesson is within 48 hours and was not paid online, you will still be charged £${lessonFee.toFixed(
-                          2
-                        )}—payable in cash at the start of your next lesson (effectively paying for 2 lessons).`}
-                  </p>
+            {cancelPromptIsWithin48Hrs && (
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
+                <div className="font-extrabold text-red-800">
+                  ⚠️ Within 48 Hours of Lesson Start Time
                 </div>
-              )}
-              <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = cancelPromptLesson;
-                    setCancelPromptLesson(null);
-                    setRescheduleLesson(target);
-                    setRescheduleDate(target.date);
-                    setRescheduleTime('');
-                  }}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
-                >
-                  Reschedule Lesson
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = cancelPromptLesson;
-                    setCancelPromptLesson(null);
-                    onCancelLesson(target);
-                  }}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
-                >
-                  {isWithin48Hrs ? 'Cancel & Accept Fee' : 'Cancel Permanently'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCancelPromptLesson(null)}
-                  className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold"
-                >
-                  Keep
-                </button>
+                <p>
+                  {cancelPromptLesson.paymentStatus === 'paid_online' ||
+                  cancelPromptLesson.paymentStatus === 'paid_cash'
+                    ? `Because this lesson starts in less than 48 hours, cancelling permanently means the £${cancelPromptFee.toFixed(
+                        2
+                      )} lesson fee is retained per our Terms & Conditions.`
+                    : `Because this lesson was booked to pay by cash and starts in less than 48 hours, the £${cancelPromptFee.toFixed(
+                        2
+                      )} fee will be expected at the start of your next lesson alongside that lesson's fee (effectively paying for 2 lessons).`}
+                </p>
               </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = cancelPromptLesson;
+                  setCancelPromptLesson(null);
+                  setRescheduleLesson(target);
+                  setRescheduleDate(target.date);
+                  setRescheduleTime('');
+                }}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+              >
+                Reschedule Lesson
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = cancelPromptLesson;
+                  setCancelPromptLesson(null);
+                  onCancelLesson(target);
+                }}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
+              >
+                {cancelPromptIsWithin48Hrs ? 'Cancel (Fee Applies)' : 'Cancel Permanently'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCancelPromptLesson(null)}
+                className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold"
+              >
+                Keep
+              </button>
             </div>
           </div>
-        );
-      })()}
+        </div>
+      )}
 
       {/* Reschedule Lesson Modal */}
       {rescheduleLesson && (
@@ -3665,7 +3910,7 @@ function PupilDashboardView({
           <div>
             <h2 className="text-lg font-extrabold text-slate-900">Book a Driving Lesson</h2>
             <p className="text-xs text-slate-500">
-              Instant confirmation • 10-min instructor notes buffer & 30-min travel radius applied
+              Pay online now or pay cash on the day • 48-hour cancellation policy applies
             </p>
           </div>
 
@@ -3957,42 +4202,49 @@ function PupilDashboardView({
               </div>
             )}
 
-            {/* Payment Method Choice (Online Card/Apple Pay vs Pay Cash on Lesson) */}
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
-              <div className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
-                Choose Payment Method
-              </div>
+            {/* Payment Method Choice (Online Card vs Pay Cash on Lesson) */}
+            <div className="space-y-2">
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
+                Payment Method
+              </label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
                   type="button"
                   onClick={() => setPaymentChoice('online')}
-                  className={`p-3.5 rounded-xl border text-left transition ${
+                  className={`p-3.5 rounded-2xl border text-left transition flex items-start gap-3 ${
                     paymentChoice === 'online'
                       ? 'bg-blue-50 border-blue-600 text-blue-950 shadow-sm'
                       : 'bg-white border-slate-200 text-slate-700 hover:border-blue-300'
                   }`}
                 >
-                  <div className="text-xs font-extrabold">
-                    💳 Pay Online Now (Card / Apple Pay)
-                  </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    Secure checkout at time of booking
+                  <CreditCard className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="text-xs font-extrabold">
+                      Pay Online Now (£{totalSingleOrRepeatPrice.toFixed(2)})
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Card, Apple Pay, or Google Pay via Stripe Checkout
+                    </div>
                   </div>
                 </button>
+
                 <button
                   type="button"
                   onClick={() => setPaymentChoice('cash')}
-                  className={`p-3.5 rounded-xl border text-left transition ${
+                  className={`p-3.5 rounded-2xl border text-left transition flex items-start gap-3 ${
                     paymentChoice === 'cash'
                       ? 'bg-emerald-50 border-emerald-600 text-emerald-950 shadow-sm'
                       : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-300'
                   }`}
                 >
-                  <div className="text-xs font-extrabold">
-                    💷 Pay Cash on Lesson
-                  </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    Pay your instructor at the start of the lesson (48h cancel policy applies)
+                  <Banknote className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="text-xs font-extrabold">
+                      Pay Cash on Lesson (£{totalSingleOrRepeatPrice.toFixed(2)})
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Paid at start of lesson • If cancelled within 48 hrs, due at next lesson
+                    </div>
                   </div>
                 </button>
               </div>
@@ -4041,13 +4293,11 @@ function PupilDashboardView({
             >
               {!selectedTime
                 ? 'Select an Available Start Time Above'
+                : paymentChoice === 'online'
+                ? `Continue to Online Payment (£${totalSingleOrRepeatPrice.toFixed(2)})`
                 : repeatIntervalWeeks > 0
-                ? `Confirm ${repeatPreview.filter((o) => o.available).length} Repeat Lessons (${
-                    paymentChoice === 'online' ? 'Pay Online' : 'Pay Cash on Lesson'
-                  })`
-                : `Confirm Booking (${
-                    paymentChoice === 'online' ? 'Pay Online' : 'Pay Cash on Lesson'
-                  }) — ${formatDisplayDate(selectedDate)} at ${selectedTime}`}
+                ? `Confirm ${validRepeatCount} Repeat Lessons (Pay Cash on Lesson)`
+                : `Confirm Booking — ${formatDisplayDate(selectedDate)} at ${selectedTime} (Cash on Lesson)`}
             </button>
           </div>
         ) : (
@@ -4165,44 +4415,42 @@ function PupilDashboardView({
               ))}
             </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
-              <div className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
-                Choose Block Payment Method
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => setPaymentChoice('online')}
-                  className={`p-3.5 rounded-xl border text-left transition ${
-                    paymentChoice === 'online'
-                      ? 'bg-blue-50 border-blue-600 text-blue-950 shadow-sm'
-                      : 'bg-white border-slate-200 text-slate-700'
-                  }`}
-                >
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setPaymentChoice('online')}
+                className={`p-3.5 rounded-2xl border text-left transition flex items-start gap-3 ${
+                  paymentChoice === 'online'
+                    ? 'bg-blue-50 border-blue-600 text-blue-950 shadow-sm'
+                    : 'bg-white border-slate-200 text-slate-700'
+                }`}
+              >
+                <CreditCard className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
+                <div>
                   <div className="text-xs font-extrabold">
-                    💳 Pay £{rates.rateBlock10} Online Now
+                    Pay Online Now (£{rates.rateBlock10})
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    Card / Apple Pay / Google Pay
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPaymentChoice('cash')}
-                  className={`p-3.5 rounded-xl border text-left transition ${
-                    paymentChoice === 'cash'
-                      ? 'bg-emerald-50 border-emerald-600 text-emerald-950 shadow-sm'
-                      : 'bg-white border-slate-200 text-slate-700'
-                  }`}
-                >
+                  <div className="text-[11px] text-slate-500">Card / Apple Pay / Google Pay</div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPaymentChoice('cash')}
+                className={`p-3.5 rounded-2xl border text-left transition flex items-start gap-3 ${
+                  paymentChoice === 'cash'
+                    ? 'bg-emerald-50 border-emerald-600 text-emerald-950 shadow-sm'
+                    : 'bg-white border-slate-200 text-slate-700'
+                }`}
+              >
+                <Banknote className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                <div>
                   <div className="text-xs font-extrabold">
-                    💷 Pay £{rates.rateBlock10} Cash on 1st Lesson
+                    Pay Cash (£{rates.rateBlock10})
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    48-hour late cancellation policy applies
-                  </div>
-                </button>
-              </div>
+                  <div className="text-[11px] text-slate-500">Paid at start of 1st block lesson</div>
+                </div>
+              </button>
             </div>
 
             <button
@@ -4227,9 +4475,9 @@ function PupilDashboardView({
             >
               {evaluatedBlockRows.some((r) => !r.available)
                 ? 'Adjust Conflicting Dates/Times Above to Book All 10 Lessons'
-                : `Confirm 10-Lesson Block (£${rates.rateBlock10} — ${
-                    paymentChoice === 'online' ? 'Pay Online' : 'Pay Cash'
-                  })`}
+                : paymentChoice === 'online'
+                ? `Pay Online for 10-Lesson Block (£${rates.rateBlock10})`
+                : `Confirm 10-Lesson Block Booking (Pay Cash £${rates.rateBlock10})`}
             </button>
           </div>
         )}
@@ -4244,69 +4492,72 @@ function PupilDashboardView({
           <p className="text-xs text-slate-400">You have no upcoming lessons booked.</p>
         ) : (
           <div className="space-y-2.5">
-            {myUpcomingLessons.map((lesson) => (
-              <div
-                key={lesson.id}
-                className="p-3.5 rounded-xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div>
-                  <div className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-slate-900">
-                    <span>
-                      {formatDisplayDate(lesson.date)} at {lesson.startTime} ({lesson.durationMinutes} mins)
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[11px] font-extrabold ${
-                        lesson.paymentStatus === 'paid_online' ||
-                        lesson.paymentStatus === 'paid_cash'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-amber-100 text-amber-800'
-                      }`}
-                    >
-                      {lesson.paymentStatus === 'paid_online'
-                        ? 'Paid Online'
-                        : lesson.paymentStatus === 'paid_cash'
-                        ? 'Cash Paid'
-                        : 'Cash Due on Lesson'}
-                    </span>
-                    {lesson.status === 'pending' && (
-                      <span className="px-2 py-0.5 rounded-full text-[11px] bg-amber-100 text-amber-800">
-                        Pending Approval
+            {myUpcomingLessons.map((lesson) => {
+              const priceAmt = Number(lesson.price ?? calculateLessonPrice(lesson, rates));
+              const isPaid =
+                lesson.paymentStatus === 'paid_online' ||
+                lesson.paymentStatus === 'paid_cash';
+              return (
+                <div
+                  key={lesson.id}
+                  className="p-3.5 rounded-xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-slate-900">
+                      <span>
+                        {formatDisplayDate(lesson.date)} at {lesson.startTime} ({lesson.durationMinutes} mins)
                       </span>
-                    )}
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                          isPaid
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {isPaid
+                          ? `Paid (£${priceAmt.toFixed(2)})`
+                          : `Cash Due (£${priceAmt.toFixed(2)})`}
+                      </span>
+                      {lesson.status === 'pending' && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] bg-amber-100 text-amber-800">
+                          Pending Approval
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      Pick-up: {lesson.pickupAddress} • Drop-off: {lesson.dropoffAddress}
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-500">
-                    Pick-up: {lesson.pickupAddress} • Drop-off: {lesson.dropoffAddress}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => downloadLessonIcs(lesson, 'PUBLISH')}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                    >
+                      📅 Add / Update Calendar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRescheduleLesson(lesson);
+                        setRescheduleDate(lesson.date);
+                        setRescheduleTime('');
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-700 hover:bg-blue-50 text-xs font-bold"
+                    >
+                      Reschedule
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCancelPromptLesson(lesson)}
+                      className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold"
+                    >
+                      Cancel
+                    </button>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => downloadLessonIcs(lesson, 'PUBLISH')}
-                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
-                  >
-                    📅 Add / Update Calendar
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRescheduleLesson(lesson);
-                      setRescheduleDate(lesson.date);
-                      setRescheduleTime('');
-                    }}
-                    className="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-700 hover:bg-blue-50 text-xs font-bold"
-                  >
-                    Reschedule
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCancelPromptLesson(lesson)}
-                    className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -4315,7 +4566,7 @@ function PupilDashboardView({
 }
 
 // ============================================================================
-// 10. PUPIL DIARY & LESSON COSTS VIEW
+// 10. PUPIL DIARY & LESSON COSTS VIEW (WITH UPCOMING AGENDA VIEW)
 // ============================================================================
 function PupilLessonDiaryAndCostsView({
   currentUser,
@@ -4327,7 +4578,7 @@ function PupilLessonDiaryAndCostsView({
   onRescheduleLesson,
   onCancelLesson,
 }) {
-  const [subTab, setSubTab] = useState('booked'); // 'booked' | 'agenda' | 'previous' | 'cancelled'
+  const [subTab, setSubTab] = useState('agenda');
   const [cancelPromptLesson, setCancelPromptLesson] = useState(null);
   const [rescheduleLesson, setRescheduleLesson] = useState(null);
   const [rescheduleDate, setRescheduleDate] = useState(getTodayDateStr());
@@ -4346,16 +4597,19 @@ function PupilLessonDiaryAndCostsView({
     [myLessons]
   );
 
-  const upcomingAgendaGroups = useMemo(() => {
-    const today = getTodayDateStr();
-    const upcoming = bookedLessons.filter((l) => normalizeDateStr(l.date) >= today);
+  const groupedBookedAgenda = useMemo(() => {
+    const groups = [];
     const map = new Map();
-    upcoming.forEach((lesson) => {
-      const d = normalizeDateStr(lesson.date);
-      if (!map.has(d)) map.set(d, []);
-      map.get(d).push(lesson);
+    bookedLessons.forEach((l) => {
+      const d = normalizeDateStr(l.date);
+      if (!map.has(d)) {
+        const entry = { date: d, items: [] };
+        map.set(d, entry);
+        groups.push(entry);
+      }
+      map.get(d).items.push(l);
     });
-    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+    return groups;
   }, [bookedLessons]);
 
   const previousLessons = useMemo(
@@ -4389,15 +4643,6 @@ function PupilLessonDiaryAndCostsView({
   const upcomingCost = Number(
     bookedLessons.reduce((sum, l) => sum + calculateLessonPrice(l, rates), 0).toFixed(2)
   );
-  const lateCancelFeeOwed = Number(
-    cancelledLessons
-      .filter((l) => l.paymentStatus === 'late_cancel_cash_owed')
-      .reduce(
-        (sum, l) => sum + Number(l.lateCancellationFee ?? calculateLessonPrice(l, rates)),
-        0
-      )
-      .toFixed(2)
-  );
 
   const rescheduleSlots = useMemo(() => {
     if (!rescheduleLesson) return [];
@@ -4418,78 +4663,53 @@ function PupilLessonDiaryAndCostsView({
   return (
     <div className="space-y-6">
       {/* Cancel vs Reschedule Prompt Modal */}
-      {cancelPromptLesson && (() => {
-        const hrsLeft = getHoursUntilLesson(cancelPromptLesson);
-        const isWithin48Hrs = hrsLeft < 48;
-        const lessonFee = Number(
-          cancelPromptLesson.price ?? calculateLessonPrice(cancelPromptLesson, rates)
-        );
-        const wasPaidOnline = cancelPromptLesson.paymentStatus === 'paid_online';
-
-        return (
-          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-              <h3 className="text-lg font-extrabold text-slate-900">
-                Cancel or Reschedule Lesson?
-              </h3>
-              <p className="text-sm text-slate-600">
-                Would you like to <strong>reschedule</strong> your lesson on{' '}
-                <strong>{formatDisplayDate(cancelPromptLesson.date)}</strong> at{' '}
-                <strong>{cancelPromptLesson.startTime}</strong>, or cancel it permanently?
-              </p>
-              {isWithin48Hrs && (
-                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
-                  <div className="font-extrabold">
-                    ⚠️ Less than 48 hours’ notice ({Math.max(0, Math.floor(hrsLeft))} hrs remaining)
-                  </div>
-                  <p>
-                    {wasPaidOnline
-                      ? `Because this lesson is within 48 hours, cancelling permanently forfeits your £${lessonFee.toFixed(
-                          2
-                        )} online payment.`
-                      : `Because this lesson is within 48 hours and was not paid online, £${lessonFee.toFixed(
-                          2
-                        )} is due in cash at the start of your next lesson (effectively paying for 2 lessons).`}
-                  </p>
-                </div>
-              )}
-              <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = cancelPromptLesson;
-                    setCancelPromptLesson(null);
-                    setRescheduleLesson(target);
-                    setRescheduleDate(target.date);
-                    setRescheduleTime('');
-                  }}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
-                >
-                  Reschedule Lesson
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = cancelPromptLesson;
-                    setCancelPromptLesson(null);
-                    onCancelLesson(target);
-                  }}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
-                >
-                  {isWithin48Hrs ? 'Cancel & Accept Fee' : 'Cancel Permanently'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCancelPromptLesson(null)}
-                  className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold"
-                >
-                  Keep
-                </button>
-              </div>
+      {cancelPromptLesson && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <h3 className="text-lg font-extrabold text-slate-900">
+              Cancel or Reschedule Lesson?
+            </h3>
+            <p className="text-sm text-slate-600">
+              Would you like to <strong>reschedule</strong> your lesson on{' '}
+              <strong>{formatDisplayDate(cancelPromptLesson.date)}</strong> at{' '}
+              <strong>{cancelPromptLesson.startTime}</strong>, or cancel it permanently?
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = cancelPromptLesson;
+                  setCancelPromptLesson(null);
+                  setRescheduleLesson(target);
+                  setRescheduleDate(target.date);
+                  setRescheduleTime('');
+                }}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+              >
+                Reschedule Lesson
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = cancelPromptLesson;
+                  setCancelPromptLesson(null);
+                  onCancelLesson(target);
+                }}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
+              >
+                Cancel Permanently
+              </button>
+              <button
+                type="button"
+                onClick={() => setCancelPromptLesson(null)}
+                className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold"
+              >
+                Keep
+              </button>
             </div>
           </div>
-        );
-      })()}
+        </div>
+      )}
 
       {/* Reschedule Lesson Modal */}
       {rescheduleLesson && (
@@ -4556,7 +4776,7 @@ function PupilLessonDiaryAndCostsView({
       )}
 
       {/* Hours & Lesson Costs Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
           <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
             Hours Completed
@@ -4589,23 +4809,23 @@ function PupilLessonDiaryAndCostsView({
             £{upcomingCost.toFixed(2)}
           </div>
         </div>
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-            Late Cancel Balance Due
-          </div>
-          <div
-            className={`text-2xl font-extrabold mt-1 ${
-              lateCancelFeeOwed > 0 ? 'text-red-600' : 'text-slate-900'
-            }`}
-          >
-            £{lateCancelFeeOwed.toFixed(2)}
-          </div>
-        </div>
       </div>
 
       {/* Segmented Toggle Buttons */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-5">
         <div className="grid grid-cols-2 sm:grid-cols-4 bg-slate-100 p-1.5 rounded-2xl gap-1">
+          <button
+            type="button"
+            onClick={() => setSubTab('agenda')}
+            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 transition ${
+              subTab === 'agenda'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Layers className="w-4 h-4" />
+            <span>Upcoming Agenda ({bookedLessons.length})</span>
+          </button>
           <button
             type="button"
             onClick={() => setSubTab('booked')}
@@ -4620,18 +4840,6 @@ function PupilLessonDiaryAndCostsView({
           </button>
           <button
             type="button"
-            onClick={() => setSubTab('agenda')}
-            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 transition ${
-              subTab === 'agenda'
-                ? 'bg-slate-900 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Layers className="w-4 h-4" />
-            <span>Upcoming Agenda ({upcomingAgendaGroups.reduce((n, [, list]) => n + list.length, 0)})</span>
-          </button>
-          <button
-            type="button"
             onClick={() => setSubTab('previous')}
             className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 transition ${
               subTab === 'previous'
@@ -4640,7 +4848,7 @@ function PupilLessonDiaryAndCostsView({
             }`}
           >
             <CheckCircle2 className="w-4 h-4" />
-            <span>Previous Lessons ({previousLessons.length})</span>
+            <span>Previous ({previousLessons.length})</span>
           </button>
           <button
             type="button"
@@ -4658,23 +4866,24 @@ function PupilLessonDiaryAndCostsView({
 
         {subTab === 'agenda' && (
           <div className="space-y-4">
-            {upcomingAgendaGroups.length === 0 ? (
+            {groupedBookedAgenda.length === 0 ? (
               <div className="text-center py-8 text-xs text-slate-400">
-                No upcoming lessons scheduled on your agenda.
+                No upcoming lessons in your agenda.
               </div>
             ) : (
-              upcomingAgendaGroups.map(([dateStr, dayItems]) => (
-                <div key={dateStr} className="rounded-2xl border border-slate-200 overflow-hidden">
-                  <div className="bg-slate-100 px-4 py-2.5 flex items-center justify-between border-b border-slate-200">
-                    <span className="text-xs font-extrabold text-slate-900">
-                      {formatDisplayDate(dateStr)}
-                    </span>
-                    <span className="text-[11px] font-bold text-slate-500">
-                      {dayItems.length} {dayItems.length === 1 ? 'Lesson' : 'Lessons'}
+              groupedBookedAgenda.map((group) => (
+                <div
+                  key={group.date}
+                  className="rounded-2xl border border-slate-200 overflow-hidden"
+                >
+                  <div className="bg-slate-100 px-4 py-2 text-xs font-extrabold text-slate-800 flex items-center justify-between">
+                    <span>{formatDisplayDate(group.date)}</span>
+                    <span className="text-slate-500">
+                      {group.items.length} {group.items.length === 1 ? 'lesson' : 'lessons'}
                     </span>
                   </div>
                   <div className="divide-y divide-slate-100 bg-white">
-                    {dayItems.map((lesson) => {
+                    {group.items.map((lesson) => {
                       const endMins =
                         timeToMinutes(lesson.startTime) + (Number(lesson.durationMinutes) || 60);
                       return (
@@ -4683,7 +4892,7 @@ function PupilLessonDiaryAndCostsView({
                           className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                         >
                           <div className="flex items-start gap-3">
-                            <span className="px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-xs font-mono font-extrabold shrink-0">
+                            <span className="px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-xs font-extrabold whitespace-nowrap">
                               {lesson.startTime} – {minutesToTime(endMins)}
                             </span>
                             <div>
@@ -4714,6 +4923,13 @@ function PupilLessonDiaryAndCostsView({
                               className="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-700 hover:bg-blue-50 text-xs font-bold"
                             >
                               Reschedule
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCancelPromptLesson(lesson)}
+                              className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold"
+                            >
+                              Cancel
                             </button>
                           </div>
                         </div>
@@ -4818,52 +5034,31 @@ function PupilLessonDiaryAndCostsView({
                 No cancelled lessons.
               </div>
             ) : (
-              cancelledLessons.map((lesson) => {
-                const feeAmt = Number(
-                  lesson.lateCancellationFee ?? calculateLessonPrice(lesson, rates)
-                );
-                return (
-                  <div
-                    key={lesson.id}
-                    className="p-4 rounded-xl border border-red-200 bg-red-50/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                  >
-                    <div>
-                      <div className="text-sm font-extrabold text-slate-900">
-                        {formatDisplayDate(lesson.date)} at {lesson.startTime} (
-                        {lesson.durationMinutes} mins)
-                      </div>
-                      <div className="text-xs text-slate-500">
-                        Pick-up: {lesson.pickupAddress}
-                      </div>
-                      {lesson.paymentStatus === 'late_cancel_cash_owed' && (
-                        <div className="text-xs font-extrabold text-red-700 mt-1">
-                          ⚠️ Cancelled &lt;48h: £{feeAmt.toFixed(2)} cash due at start of next lesson (2 lessons total)
-                        </div>
-                      )}
-                      {lesson.paymentStatus === 'late_cancel_paid_retained' && (
-                        <div className="text-xs font-bold text-slate-700 mt-1">
-                          Cancelled &lt;48h: £{feeAmt.toFixed(2)} online payment retained
-                        </div>
-                      )}
-                      {lesson.paymentStatus === 'paid_cash' && lesson.lateCancellation && (
-                        <div className="text-xs font-bold text-emerald-700 mt-1">
-                          ✓ Late cancellation fee (£{feeAmt.toFixed(2)}) settled in cash
-                        </div>
-                      )}
+              cancelledLessons.map((lesson) => (
+                <div
+                  key={lesson.id}
+                  className="p-4 rounded-xl border border-red-200 bg-red-50/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="text-sm font-extrabold text-slate-900">
+                      {formatDisplayDate(lesson.date)} at {lesson.startTime} ({lesson.durationMinutes} mins)
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => downloadLessonIcs(lesson, 'CANCEL')}
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
-                      >
-                        📅 Remove from Calendar
-                      </button>
-                      <span className="text-xs font-extrabold text-red-600">Cancelled</span>
+                    <div className="text-xs text-slate-500">
+                      Pick-up: {lesson.pickupAddress}
                     </div>
                   </div>
-                );
-              })
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => downloadLessonIcs(lesson, 'CANCEL')}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
+                    >
+                      📅 Remove from Calendar
+                    </button>
+                    <span className="text-xs font-extrabold text-red-600">Cancelled</span>
+                  </div>
+                </div>
+              ))
             )}
           </div>
         )}
@@ -4873,12 +5068,13 @@ function PupilLessonDiaryAndCostsView({
 }
 
 // ============================================================================
-// 11. INSTRUCTOR DIARY VIEW (DAY VIEW & FULL AGENDA VIEW)
+// 11. INSTRUCTOR DIARY VIEW (AGENDA VIEW + SINGLE DAY VIEW)
 // ============================================================================
 function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents }) {
-  const [viewMode, setViewMode] = useState('agenda'); // 'agenda' | 'day'
+  const [diaryMode, setDiaryMode] = useState('agenda');
+  const [agendaFilter, setAgendaFilter] = useState('all');
   const [selectedDate, setSelectedDate] = useState(getTodayDateStr());
-  const [agendaFilter, setAgendaFilter] = useState('all'); // 'all' | 'lessons' | 'rota'
+  const todayStr = getTodayDateStr();
 
   const activePupilIds = useMemo(
     () => new Set(accounts.filter((a) => a.role === 'pupil').map((a) => a.id)),
@@ -4914,64 +5110,59 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
     [rotaEvents, selectedDate]
   );
 
-  const agendaGroupedByDate = useMemo(() => {
-    const today = getTodayDateStr();
-    const combined = [];
+  const agendaGroups = useMemo(() => {
+    const items = [];
 
     if (agendaFilter === 'all' || agendaFilter === 'lessons') {
       lessons
         .filter(
           (l) =>
-            normalizeDateStr(l.date) >= today &&
+            normalizeDateStr(l.date) >= todayStr &&
             l.status !== 'cancelled' &&
             l.status !== 'declined' &&
             activePupilIds.has(l.pupilId)
         )
-        .forEach((lesson) => {
-          const startMins = timeToMinutes(lesson.startTime);
-          const endMins = startMins + (Number(lesson.durationMinutes) || 60);
-          combined.push({
-            id: `les_${lesson.id}`,
+        .forEach((l) => {
+          const startMins = timeToMinutes(l.startTime);
+          const endMins = startMins + (Number(l.durationMinutes) || 60);
+          items.push({
+            id: `les_${l.id}`,
             kind: 'lesson',
-            date: normalizeDateStr(lesson.date),
-            sortMinutes: startMins,
-            timeLabel: `${lesson.startTime} – ${minutesToTime(endMins)}`,
-            title: `${lesson.pupilName} (${lesson.durationMinutes} mins)`,
-            subtitle: `Pick-up: ${lesson.pickupAddress} • Drop-off: ${lesson.dropoffAddress}`,
-            badge: lesson.delivered
-              ? 'COMPLETED'
-              : lesson.status === 'pending'
-              ? 'PENDING'
-              : 'DRIVING LESSON',
-            rawLesson: lesson,
+            date: normalizeDateStr(l.date),
+            startMinutes: startMins,
+            timeLabel: `${l.startTime} – ${minutesToTime(endMins)}`,
+            title: `Driving Lesson: ${l.pupilName} (${l.durationMinutes} mins)`,
+            subtitle: `Pick-up: ${l.pickupAddress} • Drop-off: ${l.dropoffAddress}`,
+            badge: l.delivered ? 'COMPLETED' : l.status === 'pending' ? 'PENDING' : 'LESSON',
+            rawLesson: l,
           });
         });
     }
 
-    if (agendaFilter === 'all' || agendaFilter === 'rota') {
+    if (agendaFilter === 'all' || agendaFilter === 'work') {
       rotaEvents
         .filter(
           (r) =>
-            normalizeDateStr(r.date) >= today &&
+            normalizeDateStr(r.date) >= todayStr &&
             !/\brest\s*day\b/i.test(String(r.title || ''))
         )
         .forEach((r) => {
           const startMins = r.allDay ? 0 : Number(r.startMinutes) || 0;
           const endMins = r.allDay ? 23 * 60 + 59 : Number(r.endMinutes) || startMins + 60;
-          combined.push({
+          const bufStart = r.allDay ? 0 : Math.max(0, startMins - 60);
+          const bufEnd = r.allDay ? 24 * 60 : Math.min(24 * 60, endMins + 60);
+          items.push({
             id: `rota_${r.id}`,
             kind: 'rota',
             date: normalizeDateStr(r.date),
-            sortMinutes: startMins,
+            startMinutes: startMins,
             timeLabel: r.allDay
               ? 'All Day'
               : `${minutesToTime(startMins)} – ${minutesToTime(endMins)}`,
             title: r.title || 'Connecteam Work Shift',
             subtitle: r.allDay
-              ? 'Full day blocked'
-              : `Diary buffer blocked: ${minutesToTime(Math.max(0, startMins - 60))} – ${minutesToTime(
-                  Math.min(24 * 60, endMins + 60)
-                )}`,
+              ? 'Blocked all day for work'
+              : `Diary blocked ${minutesToTime(bufStart)} – ${minutesToTime(bufEnd)} (+1hr buffer)`,
             badge: 'CONNECTEAM WORK',
           });
         });
@@ -4979,108 +5170,92 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
 
     if (agendaFilter === 'all') {
       unavailability
-        .filter((u) => normalizeDateStr(u.date) >= today)
+        .filter((u) => normalizeDateStr(u.date) >= todayStr)
         .forEach((u) => {
-          const rawStartMins = u.allDay ? 0 : timeToMinutes(u.startTime || '09:00');
-          const rawEndMins = u.allDay ? 23 * 60 + 59 : timeToMinutes(u.endTime || '17:00');
-          const bufStart = Math.max(0, rawStartMins - 60);
-          const bufEnd = Math.min(24 * 60, rawEndMins + 60);
-          combined.push({
+          const startMins = u.allDay ? 0 : timeToMinutes(u.startTime || '09:00');
+          const endMins = u.allDay ? 23 * 60 + 59 : timeToMinutes(u.endTime || '17:00');
+          const bufStart = u.allDay ? 0 : Math.max(0, startMins - 60);
+          const bufEnd = u.allDay ? 24 * 60 : Math.min(24 * 60, endMins + 60);
+          items.push({
             id: `unav_${u.id}`,
             kind: 'unavailable',
             date: normalizeDateStr(u.date),
-            sortMinutes: rawStartMins,
-            timeLabel: u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`,
-            title: u.reason || 'Personal Unavailability',
+            startMinutes: startMins,
+            timeLabel: u.allDay
+              ? 'All Day'
+              : `${u.startTime || '09:00'} – ${u.endTime || '17:00'}`,
+            title: u.reason || 'Personal Time Off',
             subtitle: u.allDay
-              ? 'Full day blocked in diary'
-              : `Diary buffer blocked: ${minutesToTime(bufStart)} – ${minutesToTime(bufEnd)}`,
-            badge: 'TIME OFF',
+              ? 'Blocked out all day in Settings'
+              : `Diary blocked ${minutesToTime(bufStart)} – ${minutesToTime(bufEnd)} (+1hr buffer)`,
+            badge: 'UNAVAILABLE',
           });
         });
     }
 
-    combined.sort((a, b) => {
+    items.sort((a, b) => {
       const dateCmp = a.date.localeCompare(b.date);
       if (dateCmp !== 0) return dateCmp;
-      return a.sortMinutes - b.sortMinutes;
+      return a.startMinutes - b.startMinutes;
     });
 
-    const groups = new Map();
-    combined.forEach((entry) => {
-      if (!groups.has(entry.date)) groups.set(entry.date, []);
-      groups.get(entry.date).push(entry);
+    const groups = [];
+    const byDate = new Map();
+    items.forEach((item) => {
+      if (!byDate.has(item.date)) {
+        const grp = { date: item.date, entries: [] };
+        byDate.set(item.date, grp);
+        groups.push(grp);
+      }
+      byDate.get(item.date).entries.push(item);
     });
-    return Array.from(groups.entries());
-  }, [lessons, rotaEvents, unavailability, activePupilIds, agendaFilter]);
+
+    return groups;
+  }, [lessons, rotaEvents, unavailability, activePupilIds, todayStr, agendaFilter]);
 
   return (
     <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-extrabold text-slate-900">Instructor Diary</h2>
           <p className="text-xs text-slate-500">
-            Combined schedule of Connecteam work shifts (+1hr buffer), driving lessons, and time off
+            Combined schedule of Connecteam work shifts, driving lessons, and personal unavailability
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex bg-slate-100 p-1 rounded-xl">
-            <button
-              type="button"
-              onClick={() => setViewMode('agenda')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition ${
-                viewMode === 'agenda'
-                  ? 'bg-white text-blue-700 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Agenda View
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('day')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition ${
-                viewMode === 'day'
-                  ? 'bg-white text-blue-700 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Single Day View
-            </button>
-          </div>
-
-          {viewMode === 'day' && (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, -1))}
-                className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <div className="w-44">
-                <CalendarDateInput value={selectedDate} onChange={setSelectedDate} />
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, 1))}
-                className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          )}
+        <div className="inline-flex bg-slate-100 p-1 rounded-xl self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setDiaryMode('agenda')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-extrabold transition ${
+              diaryMode === 'agenda'
+                ? 'bg-white text-blue-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Agenda View
+          </button>
+          <button
+            type="button"
+            onClick={() => setDiaryMode('day')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-extrabold transition ${
+              diaryMode === 'day'
+                ? 'bg-white text-blue-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Single Day View
+          </button>
         </div>
       </div>
 
-      {viewMode === 'agenda' ? (
+      {diaryMode === 'agenda' ? (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2">
             {[
               { id: 'all', label: 'All Calendar Entries' },
               { id: 'lessons', label: 'Driving Lessons Only' },
-              { id: 'rota', label: 'Connecteam Work Only' },
+              { id: 'work', label: 'Connecteam Work Only' },
             ].map((f) => (
               <button
                 key={f.id}
@@ -5088,8 +5263,8 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
                 onClick={() => setAgendaFilter(f.id)}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
                   agendaFilter === f.id
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:border-blue-400'
                 }`}
               >
                 {f.label}
@@ -5097,54 +5272,66 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
             ))}
           </div>
 
-          {agendaGroupedByDate.length === 0 ? (
-            <div className="text-center py-10 text-sm text-slate-400 border border-dashed border-slate-200 rounded-2xl">
-              No upcoming Connecteam shifts, lessons, or time-off blocks found.
+          {agendaGroups.length === 0 ? (
+            <div className="text-center py-12 text-sm text-slate-400 border border-dashed border-slate-200 rounded-2xl">
+              No upcoming Connecteam shifts or driving lessons found in your diary.
             </div>
           ) : (
             <div className="space-y-4">
-              {agendaGroupedByDate.map(([dateStr, items]) => (
-                <div key={dateStr} className="rounded-2xl border border-slate-200 overflow-hidden">
-                  <div className="bg-slate-100 px-4 py-2.5 flex items-center justify-between border-b border-slate-200">
-                    <span className="text-xs font-extrabold text-slate-900">
-                      {formatDisplayDate(dateStr)}
+              {agendaGroups.map((group) => (
+                <div
+                  key={group.date}
+                  className="rounded-2xl border border-slate-200 overflow-hidden"
+                >
+                  <div className="bg-slate-100 px-4 py-2.5 text-xs font-extrabold text-slate-800 flex items-center justify-between">
+                    <span>
+                      {group.date === todayStr
+                        ? `Today — ${formatDisplayDate(group.date)}`
+                        : formatDisplayDate(group.date)}
                     </span>
-                    <span className="text-[11px] font-bold text-slate-500">
-                      {items.length} {items.length === 1 ? 'Entry' : 'Entries'}
+                    <span className="text-slate-500">
+                      {group.entries.length}{' '}
+                      {group.entries.length === 1 ? 'entry' : 'entries'}
                     </span>
                   </div>
 
                   <div className="divide-y divide-slate-100 bg-white">
-                    {items.map((item) => (
+                    {group.entries.map((entry) => (
                       <div
-                        key={item.id}
-                        className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        key={entry.id}
+                        className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                          entry.kind === 'rota'
+                            ? 'bg-purple-50/40'
+                            : entry.kind === 'unavailable'
+                            ? 'bg-amber-50/40'
+                            : 'bg-white'
+                        }`}
                       >
                         <div className="flex items-start gap-3">
                           <span
-                            className={`px-2.5 py-1 rounded-lg text-xs font-mono font-extrabold shrink-0 border ${
-                              item.kind === 'lesson'
-                                ? 'bg-blue-50 text-blue-800 border-blue-200'
-                                : item.kind === 'rota'
-                                ? 'bg-purple-50 text-purple-800 border-purple-200'
-                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            className={`px-2.5 py-1 rounded-lg text-xs font-extrabold whitespace-nowrap border ${
+                              entry.kind === 'rota'
+                                ? 'bg-purple-100 text-purple-900 border-purple-200'
+                                : entry.kind === 'unavailable'
+                                ? 'bg-amber-100 text-amber-900 border-amber-200'
+                                : 'bg-blue-50 text-blue-800 border-blue-200'
                             }`}
                           >
-                            {item.timeLabel}
+                            {entry.timeLabel}
                           </span>
                           <div>
                             <div className="text-sm font-extrabold text-slate-900">
-                              {item.title}
+                              {entry.title}
                             </div>
-                            <div className="text-xs text-slate-500">{item.subtitle}</div>
+                            <div className="text-xs text-slate-600">{entry.subtitle}</div>
                           </div>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
-                          {item.rawLesson && (
+                          {entry.rawLesson && (
                             <button
                               type="button"
-                              onClick={() => downloadLessonIcs(item.rawLesson, 'PUBLISH')}
+                              onClick={() => downloadLessonIcs(entry.rawLesson, 'PUBLISH')}
                               className="px-3 py-1 rounded-xl border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold"
                             >
                               📅 Add / Update Calendar
@@ -5152,14 +5339,16 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
                           )}
                           <span
                             className={`px-3 py-1 rounded-full text-[11px] font-extrabold ${
-                              item.kind === 'lesson'
-                                ? 'bg-blue-100 text-blue-800'
-                                : item.kind === 'rota'
+                              entry.kind === 'rota'
                                 ? 'bg-purple-100 text-purple-800'
-                                : 'bg-amber-100 text-amber-800'
+                                : entry.kind === 'unavailable'
+                                ? 'bg-amber-100 text-amber-800'
+                                : entry.badge === 'COMPLETED'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-blue-100 text-blue-800'
                             }`}
                           >
-                            {item.badge}
+                            {entry.badge}
                           </span>
                         </div>
                       </div>
@@ -5171,7 +5360,27 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
           )}
         </div>
       ) : (
-        <>
+        <div className="space-y-5">
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, -1))}
+              className="p-2.5 rounded-xl border border-slate-200 hover:bg-slate-100"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <div className="w-48">
+              <CalendarDateInput value={selectedDate} onChange={setSelectedDate} />
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, 1))}
+              className="p-2.5 rounded-xl border border-slate-200 hover:bg-slate-100"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+
           {dayRota.length > 0 && (
             <div className="space-y-2">
               <div className="text-xs font-bold uppercase tracking-wider text-purple-600">
@@ -5204,21 +5413,20 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
                 Personal Unavailability (+1hr Pre/Post Buffer)
               </div>
               {dayUnavailability.map((u) => {
-                const bufStart = minutesToTime(
-                  Math.max(0, timeToMinutes(u.startTime || '09:00') - 60)
-                );
-                const bufEnd = minutesToTime(
-                  Math.min(24 * 60, timeToMinutes(u.endTime || '17:00') + 60)
-                );
+                const startMins = u.allDay ? 0 : timeToMinutes(u.startTime || '09:00');
+                const endMins = u.allDay ? 24 * 60 : timeToMinutes(u.endTime || '17:00');
                 return (
                   <div
                     key={u.id}
                     className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900"
                   >
-                    {u.reason} —{' '}
+                    {u.reason} — {u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`} (Blocked:{' '}
                     {u.allDay
                       ? 'All Day'
-                      : `${u.startTime} – ${u.endTime} (Blocked: ${bufStart} – ${bufEnd})`}
+                      : `${minutesToTime(Math.max(0, startMins - 60))} – ${minutesToTime(
+                          Math.min(24 * 60, endMins + 60)
+                        )}`}
+                    )
                   </div>
                 );
               })}
@@ -5279,14 +5487,14 @@ function GoogleStyleDiaryView({ accounts, lessons, unavailability, rotaEvents })
               ))
             )}
           </div>
-        </>
+        </div>
       )}
     </div>
   );
 }
 
 // ============================================================================
-// 12. INSTRUCTOR PUPILS DIRECTORY VIEW
+// 12. INSTRUCTOR PUPILS DIRECTORY VIEW (INCLUDES THEORY & PRACTICAL TESTS)
 // ============================================================================
 function InstructorPupilsDirectoryView({
   accounts,
@@ -5300,14 +5508,14 @@ function InstructorPupilsDirectoryView({
 }) {
   const pupils = useMemo(() => accounts.filter((a) => a.role === 'pupil'), [accounts]);
   const [selectedPupilId, setSelectedPupilId] = useState(pupils[0]?.id || '');
-  const [lessonFilter, setLessonFilter] = useState('future'); // 'future' | 'past'
+  const [lessonFilter, setLessonFilter] = useState('future');
   const [confirmDeletePupil, setConfirmDeletePupil] = useState(null);
 
   const [showManualLessonForm, setShowManualLessonForm] = useState(false);
   const [manualDate, setManualDate] = useState(getTodayDateStr());
   const [manualStartTime, setManualStartTime] = useState('10:00');
   const [manualDuration, setManualDuration] = useState(60);
-  const [manualStatus, setManualStatus] = useState('confirmed'); // 'confirmed' | 'delivered' | 'cancelled'
+  const [manualStatus, setManualStatus] = useState('confirmed');
   const [manualNote, setManualNote] = useState('');
 
   useEffect(() => {
@@ -5327,7 +5535,7 @@ function InstructorPupilsDirectoryView({
   const [pupilPinDraft, setPupilPinDraft] = useState('');
   const [pupilPasswordResetDraft, setPupilPasswordResetDraft] = useState('');
 
-  // Theory & Practical Driving Test Drafts for Selected Pupil
+  // Theory & Practical Test draft states for selected pupil
   const [theoryDateDraft, setTheoryDateDraft] = useState('');
   const [theoryPassedDraft, setTheoryPassedDraft] = useState(false);
   const [practicalDateDraft, setPracticalDateDraft] = useState('');
@@ -5353,7 +5561,15 @@ function InstructorPupilsDirectoryView({
       setPracticalCentreDraft(selectedPupil.practicalTestCentre || TEST_CENTRES[0].name);
       setPracticalPassedDraft(Boolean(selectedPupil.practicalTestPassed));
     }
-  }, [selectedPupil?.id]);
+  }, [
+    selectedPupil?.id,
+    selectedPupil?.theoryTestDate,
+    selectedPupil?.theoryTestPassed,
+    selectedPupil?.practicalTestDate,
+    selectedPupil?.practicalTestTime,
+    selectedPupil?.practicalTestCentre,
+    selectedPupil?.practicalTestPassed,
+  ]);
 
   if (pupils.length === 0) {
     return (
@@ -5637,17 +5853,40 @@ function InstructorPupilsDirectoryView({
                     No future lessons booked for {selectedPupil.name}.
                   </p>
                 ) : (
-                  futureLessons.map((l) => (
-                    <div
-                      key={l.id}
-                      className="p-3.5 rounded-xl border border-slate-200 flex items-center justify-between text-xs"
-                    >
-                      <span className="font-extrabold text-slate-900">
-                        {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
-                      </span>
-                      <span className="font-bold text-blue-600">Booked</span>
-                    </div>
-                  ))
+                  futureLessons.map((l) => {
+                    const isPaid =
+                      l.paymentStatus === 'paid_online' || l.paymentStatus === 'paid_cash';
+                    return (
+                      <div
+                        key={l.id}
+                        className="p-3.5 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="font-extrabold text-slate-900">
+                          {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-bold ${
+                              isPaid
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {isPaid ? 'Paid' : 'Cash Due'}
+                          </span>
+                          {!isPaid && (
+                            <button
+                              type="button"
+                              onClick={() => onUpdateLessonPaymentStatus(l, 'paid_cash')}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold"
+                            >
+                              Mark Paid
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
                 )}
               </div>
             ) : (
@@ -5657,47 +5896,40 @@ function InstructorPupilsDirectoryView({
                     No previous lessons recorded yet.
                   </p>
                 ) : (
-                  pastLessons.map((l) => (
-                    <div
-                      key={l.id}
-                      className="p-3.5 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs"
-                    >
-                      <div>
+                  pastLessons.map((l) => {
+                    const isLateOwed = l.paymentStatus === 'late_cancel_cash_owed';
+                    return (
+                      <div
+                        key={l.id}
+                        className="p-3.5 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
                         <span className="font-extrabold text-slate-900">
                           {formatDisplayDate(l.date)} • {l.startTime} ({l.durationMinutes} mins)
                         </span>
-                        {l.paymentStatus === 'late_cancel_cash_owed' && (
-                          <span className="ml-2 px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-extrabold">
-                            Late Cancel Fee Owed (£
-                            {Number(
-                              l.lateCancellationFee ??
-                                calculateLessonPrice(
-                                  l,
-                                  getPupilEffectiveRates(selectedPupil, settings)
-                                )
-                            ).toFixed(2)}
-                            )
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {isLateOwed && (
+                            <>
+                              <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold">
+                                Late Cancel Fee Owed
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onUpdateLessonPaymentStatus(l, 'paid_cash')}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold"
+                              >
+                                Mark Paid
+                              </button>
+                            </>
+                          )}
+                          {l.delivered ? (
+                            <span className="font-extrabold text-emerald-600">Delivered</span>
+                          ) : (
+                            <span className="font-extrabold text-red-600">Cancelled</span>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        {l.paymentStatus === 'late_cancel_cash_owed' && (
-                          <button
-                            type="button"
-                            onClick={() => onUpdateLessonPaymentStatus(l, 'paid_cash')}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold"
-                          >
-                            Mark Fee Paid
-                          </button>
-                        )}
-                        {l.delivered ? (
-                          <span className="font-extrabold text-emerald-600">Delivered</span>
-                        ) : (
-                          <span className="font-extrabold text-red-600">Cancelled</span>
-                        )}
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -5753,29 +5985,21 @@ function InstructorPupilsDirectoryView({
             </div>
           </div>
 
-          {/* DVSA Theory & Practical Driving Tests Card (Moved from Syllabus Tab) */}
-          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
+          {/* DVSA Theory & Practical Driving Tests Card (Moved directly under Driving Licence Details) */}
+          <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <div>
-              <h3 className="text-base font-extrabold text-slate-900">
+              <h3 className="text-sm font-extrabold text-slate-900">
                 DVSA Theory & Practical Driving Tests
               </h3>
               <p className="text-xs text-slate-500">
-                Record {selectedPupil.name}’s Theory Test date and tick Passed once completed to unlock Practical Driving Test details.
+                Record {selectedPupil.name}’s Theory Test pass date and Practical Driving Test booking details.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Theory Test Box */}
               <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-extrabold text-slate-900">1. DVSA Theory Test</span>
-                  {theoryPassedDraft && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2.5 py-0.5 rounded-full">
-                      <CheckCircle2 className="w-3 h-3" /> Passed
-                    </span>
-                  )}
-                </div>
-
+                <div className="text-xs font-extrabold text-slate-900">1. DVSA Theory Test</div>
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">
                     Theory Test Date
@@ -5786,8 +6010,7 @@ function InstructorPupilsDirectoryView({
                     placeholder="Select theory test date"
                   />
                 </div>
-
-                <label className="flex items-center gap-2.5 text-xs font-bold text-slate-800 cursor-pointer pt-1">
+                <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
                   <input
                     type="checkbox"
                     disabled={!theoryDateDraft}
@@ -5808,17 +6031,17 @@ function InstructorPupilsDirectoryView({
                 }`}
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-extrabold text-slate-900">
+                  <span className="text-xs font-extrabold text-slate-900">
                     2. DVSA Practical Driving Test
                   </span>
                   {!theoryPassedDraft && (
                     <span className="text-[11px] font-bold text-slate-500">
-                      Pass Theory Test first to unlock
+                      Tick Theory Passed first
                     </span>
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
                     <label className="block text-xs font-bold text-slate-600 mb-1">
                       Driving Test Date
@@ -5827,7 +6050,7 @@ function InstructorPupilsDirectoryView({
                       value={practicalDateDraft}
                       disabled={!theoryPassedDraft}
                       onChange={setPracticalDateDraft}
-                      placeholder="Select driving test date"
+                      placeholder="Select test date"
                     />
                   </div>
                   <div>
@@ -5839,7 +6062,7 @@ function InstructorPupilsDirectoryView({
                       disabled={!theoryPassedDraft}
                       value={practicalTimeDraft}
                       onChange={(e) => setPracticalTimeDraft(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm disabled:bg-slate-100"
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm disabled:bg-slate-100"
                     />
                   </div>
                 </div>
@@ -5852,7 +6075,7 @@ function InstructorPupilsDirectoryView({
                     disabled={!theoryPassedDraft}
                     value={practicalCentreDraft}
                     onChange={(e) => setPracticalCentreDraft(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm disabled:bg-slate-100"
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm disabled:bg-slate-100"
                   >
                     {TEST_CENTRES.map((tc) => (
                       <option key={tc.id} value={tc.name}>
@@ -5862,7 +6085,7 @@ function InstructorPupilsDirectoryView({
                   </select>
                 </div>
 
-                <label className="flex items-center gap-2.5 text-xs font-bold text-slate-800 cursor-pointer pt-1">
+                <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
                   <input
                     type="checkbox"
                     disabled={!theoryPassedDraft}
@@ -5881,14 +6104,16 @@ function InstructorPupilsDirectoryView({
                 await onUpdateAccount(selectedPupil.id, {
                   theoryTestDate: normalizeDateStr(theoryDateDraft),
                   theoryTestPassed: theoryPassedDraft,
-                  practicalTestDate: theoryPassedDraft ? normalizeDateStr(practicalDateDraft) : '',
+                  practicalTestDate: theoryPassedDraft
+                    ? normalizeDateStr(practicalDateDraft)
+                    : '',
                   practicalTestTime: theoryPassedDraft ? practicalTimeDraft : '',
                   practicalTestCentre: theoryPassedDraft ? practicalCentreDraft : '',
                   practicalTestPassed: theoryPassedDraft ? practicalPassedDraft : false,
                 });
-                showToast(`Saved ${selectedPupil.name}'s test details!`);
+                showToast(`Saved test details for ${selectedPupil.name}!`);
               }}
-              className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
             >
               Save Pupil Test Dates
             </button>
@@ -6089,13 +6314,14 @@ function InstructorPupilsDirectoryView({
 }
 
 // ============================================================================
-// 13. DVSA PROGRESS SYLLABUS (5-DOT INTERACTIVE SCALE)
+// 13. DVSA PROGRESS SYLLABUS VIEW (TESTS SHOWN FOR PUPILS ONLY; MOVED FOR INSTRUCTOR)
 // ============================================================================
 function SyllabusFlowchartView({
   isInstructor,
   currentUser,
   accounts,
   onUpdateAccount,
+  onSaveTestsAndAutoBook,
   showToast,
 }) {
   const pupils = useMemo(() => accounts.filter((a) => a.role === 'pupil'), [accounts]);
@@ -6113,6 +6339,36 @@ function SyllabusFlowchartView({
     ? pupils.find((p) => p.id === selectedPupilId) || null
     : currentUser;
 
+  const [theoryDate, setTheoryDate] = useState(targetPupil?.theoryTestDate || '');
+  const [theoryPassed, setTheoryPassed] = useState(Boolean(targetPupil?.theoryTestPassed));
+  const [practicalDate, setPracticalDate] = useState(targetPupil?.practicalTestDate || '');
+  const [practicalTime, setPracticalTime] = useState(targetPupil?.practicalTestTime || '10:00');
+  const [practicalCentre, setPracticalCentre] = useState(
+    targetPupil?.practicalTestCentre || TEST_CENTRES[0].name
+  );
+  const [practicalPassed, setPracticalPassed] = useState(
+    Boolean(targetPupil?.practicalTestPassed)
+  );
+
+  useEffect(() => {
+    if (targetPupil) {
+      setTheoryDate(targetPupil.theoryTestDate || '');
+      setTheoryPassed(Boolean(targetPupil.theoryTestPassed));
+      setPracticalDate(targetPupil.practicalTestDate || '');
+      setPracticalTime(targetPupil.practicalTestTime || '10:00');
+      setPracticalCentre(targetPupil.practicalTestCentre || TEST_CENTRES[0].name);
+      setPracticalPassed(Boolean(targetPupil.practicalTestPassed));
+    }
+  }, [
+    targetPupil?.id,
+    targetPupil?.theoryTestDate,
+    targetPupil?.theoryTestPassed,
+    targetPupil?.practicalTestDate,
+    targetPupil?.practicalTestTime,
+    targetPupil?.practicalTestCentre,
+    targetPupil?.practicalTestPassed,
+  ]);
+
   if (!targetPupil) {
     return (
       <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400 text-sm">
@@ -6122,6 +6378,7 @@ function SyllabusFlowchartView({
   }
 
   const progressMap = targetPupil.progress || {};
+  const theoryLockedForPupil = !isInstructor && Boolean(targetPupil.theoryTestPassed);
 
   return (
     <div className="space-y-6">
@@ -6144,6 +6401,150 @@ function SyllabusFlowchartView({
         </div>
       )}
 
+      {/* Pupil Theory & Practical Test Self-Service Card */}
+      {!isInstructor && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
+          <div>
+            <h2 className="text-lg font-extrabold text-slate-900">
+              DVSA Theory & Practical Driving Tests
+            </h2>
+            <p className="text-xs text-slate-500">
+              Enter your Theory Test date and tick Passed once completed to unlock Practical Driving Test booking.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            {/* Theory Test Box */}
+            <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-extrabold text-slate-900">1. DVSA Theory Test</span>
+                {theoryLockedForPupil && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2.5 py-0.5 rounded-full">
+                    <Lock className="w-3 h-3" /> Passed & Locked
+                  </span>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  Theory Test Date
+                </label>
+                <CalendarDateInput
+                  value={theoryDate}
+                  disabled={theoryLockedForPupil}
+                  onChange={setTheoryDate}
+                  placeholder="Select theory test date"
+                />
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs font-bold text-slate-800 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  disabled={theoryLockedForPupil || !theoryDate}
+                  checked={theoryPassed}
+                  onChange={(e) => setTheoryPassed(e.target.checked)}
+                  className="w-4 h-4 rounded text-emerald-600"
+                />
+                <span>Passed on this date</span>
+              </label>
+            </div>
+
+            {/* Practical Driving Test Box */}
+            <div
+              className={`p-4 rounded-2xl border space-y-3 transition ${
+                theoryPassed
+                  ? 'border-blue-200 bg-blue-50/40'
+                  : 'border-slate-200 bg-slate-100/80 opacity-65'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-extrabold text-slate-900">
+                  2. DVSA Practical Driving Test
+                </span>
+                {!theoryPassed && (
+                  <span className="text-[11px] font-bold text-slate-500">
+                    Pass Theory Test first to unlock
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Driving Test Date
+                  </label>
+                  <CalendarDateInput
+                    value={practicalDate}
+                    minDate={getTodayDateStr()}
+                    disabled={!theoryPassed}
+                    onChange={setPracticalDate}
+                    placeholder="Select driving test date"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Test Time
+                  </label>
+                  <input
+                    type="time"
+                    disabled={!theoryPassed}
+                    value={practicalTime}
+                    onChange={(e) => setPracticalTime(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm disabled:bg-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  DVSA Test Centre
+                </label>
+                <select
+                  disabled={!theoryPassed}
+                  value={practicalCentre}
+                  onChange={(e) => setPracticalCentre(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm disabled:bg-slate-100"
+                >
+                  {TEST_CENTRES.map((tc) => (
+                    <option key={tc.id} value={tc.name}>
+                      {tc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs font-bold text-slate-800 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  disabled={!theoryPassed}
+                  checked={practicalPassed}
+                  onChange={(e) => setPracticalPassed(e.target.checked)}
+                  className="w-4 h-4 rounded text-emerald-600"
+                />
+                <span>Practical Driving Test Passed</span>
+              </label>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={async () => {
+              await onSaveTestsAndAutoBook({
+                theoryTestDate: theoryDate,
+                theoryTestPassed: theoryPassed,
+                practicalTestDate: practicalDate,
+                practicalTestTime: practicalTime,
+                practicalTestCentre: practicalCentre,
+                practicalTestPassed: practicalPassed,
+              });
+            }}
+            className="px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm"
+          >
+            Save Test Details & Check Diary Availability
+          </button>
+        </div>
+      )}
+
       {/* DVSA Syllabus Topics */}
       <div className="space-y-4">
         {DVSA_SYLLABUS.map((section) => (
@@ -6161,7 +6562,6 @@ function SyllabusFlowchartView({
 
                 const handleSelectDot = async (dotValue) => {
                   if (!isInstructor) return;
-                  // Clicking the already-selected dot resets back to Not Started (0)
                   const nextVal = currentLevel === dotValue ? 0 : dotValue;
                   const nextMeta = PROGRESS_LEVELS[nextVal] || PROGRESS_LEVELS[0];
                   const nextProgress = {
@@ -6197,10 +6597,8 @@ function SyllabusFlowchartView({
 
                     {/* 5-Dot Horizontal Progress Scale */}
                     <div className="relative flex items-center justify-between pt-1 pb-2 px-1">
-                      {/* Base Grey Line */}
                       <div className="absolute left-3 right-3 h-1.5 bg-slate-200 rounded-full" />
 
-                      {/* Coloured Progress Fill Line */}
                       {currentLevel >= 2 && (
                         <div
                           style={{ width: `calc(${fillPercent}% - 6px)` }}
@@ -6208,7 +6606,6 @@ function SyllabusFlowchartView({
                         />
                       )}
 
-                      {/* 5 Clickable Dots (1=Introduced ... 5=Independent) */}
                       {[1, 2, 3, 4, 5].map((dotNum) => {
                         const isFilled = currentLevel >= dotNum;
                         const dotStage = PROGRESS_LEVELS[dotNum];
@@ -6444,12 +6841,8 @@ function AccountAndCalendarSettingsView({
   onSyncRotaFromText,
   showToast,
 }) {
-  const safeUser = currentUser || {};
   const safeSettings = { ...DEFAULT_SCHOOL_SETTINGS, ...(settings || {}) };
-  const lessonFeedUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/api/lessons.ics`
-      : '/api/lessons.ics';
+  const safeUser = currentUser || {};
 
   // Pupil Driving Licence & Saved Locations State
   const [licenceNumber, setLicenceNumber] = useState(safeUser.licenceNumber || '');
@@ -6464,22 +6857,18 @@ function AccountAndCalendarSettingsView({
 
   // Instructor Settings Draft
   const [localSettings, setLocalSettings] = useState(safeSettings);
-  const [termsDraft, setTermsDraft] = useState(
-    safeSettings.termsAndConditions || DEFAULT_TERMS_TEXT
-  );
+  const [termsDraft, setTermsDraft] = useState(safeSettings.termsAndConditions || DEFAULT_TERMS_TEXT);
   const [rotaUrl, setRotaUrl] = useState(safeSettings.rotaUrl || '');
   const [showAppsScriptHelper, setShowAppsScriptHelper] = useState(false);
 
   // Multiple EmailJS Services Draft State
   const [emailServicesDraft, setEmailServicesDraft] = useState(() => {
-    const existing = Array.isArray(safeSettings.emailjsServices)
-      ? [...safeSettings.emailjsServices]
-      : [];
+    const existing = Array.isArray(safeSettings.emailjsServices) ? [...safeSettings.emailjsServices] : [];
     if (
       safeSettings.emailjsServiceId &&
       safeSettings.emailjsTemplateId &&
       safeSettings.emailjsPublicKey &&
-      !existing.some((s) => s.serviceId === safeSettings.emailjsServiceId)
+      !existing.some((s) => s && s.serviceId === safeSettings.emailjsServiceId)
     ) {
       existing.unshift({
         id: 'primary_legacy',
@@ -6515,7 +6904,7 @@ function AccountAndCalendarSettingsView({
   const sortedUnavailability = useMemo(
     () =>
       (Array.isArray(unavailability) ? unavailability : [])
-        .filter(Boolean)
+        .filter((u) => u && typeof u === 'object')
         .sort((a, b) => {
           const dateCmp = normalizeDateStr(a.date).localeCompare(normalizeDateStr(b.date));
           if (dateCmp !== 0) return dateCmp;
@@ -6533,38 +6922,32 @@ function AccountAndCalendarSettingsView({
     setDvlaCheckCode(safeUser.dvlaCheckCode || '');
     setGlassesRequired(Boolean(safeUser.glassesRequired));
     setMyPinDraft(safeUser.pupilPin || '');
-    setNewLocArea(safeUser.postcodeArea || 'PO19');
   }, [safeUser.id]);
 
   useEffect(() => {
-    const merged = { ...DEFAULT_SCHOOL_SETTINGS, ...(settings || {}) };
-    setLocalSettings(merged);
-    setTermsDraft(merged.termsAndConditions || DEFAULT_TERMS_TEXT);
-    setRotaUrl(merged.rotaUrl || '');
-    const existing = Array.isArray(merged.emailjsServices) ? [...merged.emailjsServices] : [];
+    setLocalSettings(safeSettings);
+    setTermsDraft(safeSettings.termsAndConditions || DEFAULT_TERMS_TEXT);
+    setRotaUrl(safeSettings.rotaUrl || '');
+    const existing = Array.isArray(safeSettings.emailjsServices) ? [...safeSettings.emailjsServices] : [];
     if (
-      merged.emailjsServiceId &&
-      merged.emailjsTemplateId &&
-      merged.emailjsPublicKey &&
-      !existing.some((s) => s.serviceId === merged.emailjsServiceId)
+      safeSettings.emailjsServiceId &&
+      safeSettings.emailjsTemplateId &&
+      safeSettings.emailjsPublicKey &&
+      !existing.some((s) => s && s.serviceId === safeSettings.emailjsServiceId)
     ) {
       existing.unshift({
         id: 'primary_legacy',
         label: 'Primary EmailJS Service',
-        serviceId: merged.emailjsServiceId,
-        templateId: merged.emailjsTemplateId,
-        publicKey: merged.emailjsPublicKey,
+        serviceId: safeSettings.emailjsServiceId,
+        templateId: safeSettings.emailjsTemplateId,
+        publicKey: safeSettings.emailjsPublicKey,
       });
     }
     setEmailServicesDraft(existing);
   }, [settings]);
 
   if (!currentUser) {
-    return (
-      <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500 text-sm">
-        Please sign in to view and manage your account settings.
-      </div>
-    );
+    return null;
   }
 
   const handleAddAlternativeLocation = async (e) => {
@@ -6624,6 +7007,8 @@ function AccountAndCalendarSettingsView({
     });
   });
 }`;
+
+  const lessonFeedUrl = `${window.location.origin}/api/lessons.ics`;
 
   return (
     <div className="space-y-6">
@@ -6707,8 +7092,9 @@ function AccountAndCalendarSettingsView({
                         showToast('Please enter a 4-digit PIN.', 'error');
                         return;
                       }
-                      const taken = accounts.some(
+                      const taken = (Array.isArray(accounts) ? accounts : []).some(
                         (a) =>
+                          a &&
                           a.id !== currentUser.id &&
                           a.role === 'pupil' &&
                           String(a.pupilPin || '') === myPinDraft
@@ -6892,7 +7278,9 @@ function AccountAndCalendarSettingsView({
                     dvlaCheckCode,
                     glassesRequired,
                   });
-                  const instructor = accounts.find((a) => a.role === 'instructor');
+                  const instructor = (Array.isArray(accounts) ? accounts : []).find(
+                    (a) => a && a.role === 'instructor'
+                  );
                   if (instructor) {
                     await onSendMessage({
                       fromId: currentUser.id,
@@ -7137,20 +7525,20 @@ function AccountAndCalendarSettingsView({
             </button>
           </div>
 
-          {/* 1a. Stripe Online Payments (Optional Payment Links Fallback) */}
+          {/* 1a. Stripe Online Payments Setup */}
           <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <div>
               <h2 className="text-lg font-extrabold text-slate-900">
                 Stripe Online Payments (Card / Apple Pay / Google Pay)
               </h2>
               <p className="text-xs text-slate-600">
-                Once <code>STRIPE_SECRET_KEY</code> is added in Vercel, dynamic checkout runs automatically. You can also paste optional Stripe Payment Links below as a backup.
+                When <code>STRIPE_SECRET_KEY</code> is added in Vercel Environment Variables, pupils are automatically sent to Stripe Checkout for the exact lesson price. Optionally paste static Stripe Payment Links below as a backup.
               </p>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  1 Hour Stripe Payment Link (Optional)
+                  1-Hour Payment Link (Optional)
                 </label>
                 <input
                   type="url"
@@ -7164,7 +7552,7 @@ function AccountAndCalendarSettingsView({
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  1.5 Hours Stripe Payment Link (Optional)
+                  1.5-Hour Payment Link (Optional)
                 </label>
                 <input
                   type="url"
@@ -7178,7 +7566,7 @@ function AccountAndCalendarSettingsView({
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  2 Hours Stripe Payment Link (Optional)
+                  2-Hour Payment Link (Optional)
                 </label>
                 <input
                   type="url"
@@ -7192,16 +7580,13 @@ function AccountAndCalendarSettingsView({
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  10-Lesson Block Stripe Link (Optional)
+                  10-Lesson Block Payment Link (Optional)
                 </label>
                 <input
                   type="url"
                   value={localSettings.stripePaymentLinkBlock10 || ''}
                   onChange={(e) =>
-                    setLocalSettings((s) => ({
-                      ...s,
-                      stripePaymentLinkBlock10: e.target.value,
-                    }))
+                    setLocalSettings((s) => ({ ...s, stripePaymentLinkBlock10: e.target.value }))
                   }
                   placeholder="https://buy.stripe.com/..."
                   className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
@@ -7213,7 +7598,7 @@ function AccountAndCalendarSettingsView({
               onClick={() => onUpdateSettings(localSettings)}
               className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
             >
-              Save Stripe Links
+              Save Stripe Payment Settings
             </button>
           </div>
 
@@ -7343,14 +7728,14 @@ function AccountAndCalendarSettingsView({
             )}
           </div>
 
-          {/* 3. Manual Diary Unavailability (Start Date -> End Date Range) */}
+          {/* 3. Manual Diary Unavailability (Start Date -> End Date Range + 1hr Buffer) */}
           <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
             <div>
               <h2 className="text-lg font-extrabold text-slate-900">
-                Block Out Holidays / Personal Unavailability
+                Block Out Holidays / Appointments
               </h2>
               <p className="text-xs text-slate-600">
-                Choose a Start Date and End Date to block out a single day or an entire holiday range at once. Timed appointments automatically block <strong>1 hour before</strong> and <strong>1 hour after</strong>.
+                Choose a Start Date and End Date to block out a single day or an entire holiday range. Timed appointments automatically block <strong>1 hour before</strong> and <strong>1 hour after</strong>.
               </p>
             </div>
 
@@ -7434,26 +7819,35 @@ function AccountAndCalendarSettingsView({
             {sortedUnavailability.length > 0 && (
               <div className="space-y-2 pt-2">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Scheduled Time Off (Closest to Furthest)
+                  Scheduled Time Off (Closest to Furthest • +1hr Buffer on Timed Blocks)
                 </div>
-                {sortedUnavailability.map((u) => (
-                  <div
-                    key={u.id}
-                    className="p-3 rounded-xl border border-slate-200 bg-white text-slate-900 flex items-center justify-between text-xs"
-                  >
-                    <span>
-                      <strong>{formatDisplayDate(u.date)}:</strong> {u.reason} (
-                      {u.allDay ? 'All Day' : `${u.startTime} – ${u.endTime}`})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onRemoveUnavailability(u.id)}
-                      className="text-red-600 font-bold hover:underline"
+                {sortedUnavailability.map((u) => {
+                  const sMins = u.allDay ? 0 : timeToMinutes(u.startTime || '09:00');
+                  const eMins = u.allDay ? 24 * 60 : timeToMinutes(u.endTime || '17:00');
+                  return (
+                    <div
+                      key={u.id}
+                      className="p-3 rounded-xl border border-slate-200 bg-white text-slate-900 flex items-center justify-between text-xs"
                     >
-                      Remove
-                    </button>
-                  </div>
-                ))}
+                      <span>
+                        <strong>{formatDisplayDate(u.date)}:</strong> {u.reason} (
+                        {u.allDay
+                          ? 'All Day'
+                          : `${u.startTime} – ${u.endTime} • Blocked ${minutesToTime(
+                              Math.max(0, sMins - 60)
+                            )} – ${minutesToTime(Math.min(24 * 60, eMins + 60))}`}
+                        )
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveUnavailability(u.id)}
+                        className="text-red-600 font-bold hover:underline"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -7466,7 +7860,7 @@ function AccountAndCalendarSettingsView({
                   Pupil Terms & Conditions
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Shown to new pupils immediately after they register. Edit anytime below.
+                  Shown to new pupils during onboarding. Edit anytime below.
                 </p>
               </div>
               <button
