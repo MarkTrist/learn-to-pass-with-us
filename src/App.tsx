@@ -43,55 +43,39 @@ import {
 } from 'firebase/auth';
 
 // ============================================================================
-// FIREBASE INITIALIZATION
+// FIREBASE INITIALIZATION (Safe env lookup without esbuild empty-import-meta warning)
 // ============================================================================
-const DEFAULT_DUMMY_API_KEY = 'AIzaSyDummyKeyForPreviewEnvironment12345';
-
-const getEnvVar = (key, fallback) => {
+const getViteEnv = () => {
   try {
-    const env = new Function(
-      'try { return import.meta.env || {}; } catch (e) { return {}; }'
-    )();
-    if (env && env[key]) return env[key];
+    // eslint-disable-next-line no-new-func
+    return Function('return import.meta.env')() || {};
   } catch {
-    // ignore in non-ESM targets
+    return (typeof process !== 'undefined' && process.env) || {};
   }
-  if (typeof process !== 'undefined' && process.env && process.env[key]) {
-    return process.env[key];
-  }
-  return fallback;
 };
+
+const viteEnv = getViteEnv();
 
 const firebaseConfig = {
-  apiKey: getEnvVar('VITE_FIREBASE_API_KEY', DEFAULT_DUMMY_API_KEY),
-  authDomain: getEnvVar(
-    'VITE_FIREBASE_AUTH_DOMAIN',
-    'learn-2-pass-with-us.firebaseapp.com'
-  ),
-  projectId: getEnvVar('VITE_FIREBASE_PROJECT_ID', 'learn-2-pass-with-us'),
-  storageBucket: getEnvVar(
-    'VITE_FIREBASE_STORAGE_BUCKET',
-    'learn-2-pass-with-us.appspot.com'
-  ),
-  messagingSenderId: getEnvVar(
-    'VITE_FIREBASE_MESSAGING_SENDER_ID',
-    '123456789012'
-  ),
-  appId: getEnvVar(
-    'VITE_FIREBASE_APP_ID',
-    '1:123456789012:web:abcdef1234567890'
-  ),
+  apiKey: viteEnv.VITE_FIREBASE_API_KEY || '',
+  authDomain:
+    viteEnv.VITE_FIREBASE_AUTH_DOMAIN || 'learn-2-pass-with-us.firebaseapp.com',
+  projectId: viteEnv.VITE_FIREBASE_PROJECT_ID || 'learn-2-pass-with-us',
+  storageBucket:
+    viteEnv.VITE_FIREBASE_STORAGE_BUCKET || 'learn-2-pass-with-us.appspot.com',
+  messagingSenderId:
+    viteEnv.VITE_FIREBASE_MESSAGING_SENDER_ID || '123456789012',
+  appId:
+    viteEnv.VITE_FIREBASE_APP_ID || '1:123456789012:web:abcdef1234567890',
 };
 
-const isPreviewDemoMode =
-  !firebaseConfig.apiKey || firebaseConfig.apiKey === DEFAULT_DUMMY_API_KEY;
+const hasFirebaseKey = Boolean(firebaseConfig.apiKey);
 
-const app =
-  !isPreviewDemoMode
-    ? getApps().length === 0
-      ? initializeApp(firebaseConfig)
-      : getApps()[0]
-    : null;
+const app = hasFirebaseKey
+  ? getApps().length === 0
+    ? initializeApp(firebaseConfig)
+    : getApps()[0]
+  : null;
 const db = app ? getFirestore(app) : null;
 const auth = app ? getAuth(app) : null;
 
@@ -202,8 +186,43 @@ const DVSA_SYLLABUS_TOPICS = [
 ];
 
 // ============================================================================
-// UTILITY & BIOMETRIC WEBAUTHN HELPERS
+// UTILITY, PRICING & BIOMETRIC WEBAUTHN HELPERS
 // ============================================================================
+function getLessonPriceForDuration({
+  durationMinutes = 60,
+  pupil = null,
+  schoolSettings = {},
+}) {
+  const default1h = Number(schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38);
+  const rate1h =
+    pupil?.customRate1h !== undefined && pupil?.customRate1h !== ''
+      ? Number(pupil.customRate1h)
+      : pupil?.hourlyRate !== undefined &&
+        pupil?.hourlyRate !== '' &&
+        Number(pupil.hourlyRate) !== Number(schoolSettings.hourlyRate ?? 38)
+      ? Number(pupil.hourlyRate)
+      : default1h;
+
+  const rate15h =
+    pupil?.customRate15h !== undefined && pupil?.customRate15h !== ''
+      ? Number(pupil.customRate15h)
+      : schoolSettings.rate15h !== undefined && schoolSettings.rate15h !== ''
+      ? Number(schoolSettings.rate15h)
+      : Math.round(rate1h * 1.5 * 100) / 100;
+
+  const rate2h =
+    pupil?.customRate2h !== undefined && pupil?.customRate2h !== ''
+      ? Number(pupil.customRate2h)
+      : schoolSettings.rate2h !== undefined && schoolSettings.rate2h !== ''
+      ? Number(schoolSettings.rate2h)
+      : Math.round(rate1h * 2 * 100) / 100;
+
+  if (durationMinutes === 60) return Math.round(rate1h * 100) / 100;
+  if (durationMinutes === 90) return Math.round(rate15h * 100) / 100;
+  if (durationMinutes === 120) return Math.round(rate2h * 100) / 100;
+  return Math.round(rate1h * (durationMinutes / 60) * 100) / 100;
+}
+
 function pad2(n) {
   return String(n).padStart(2, '0');
 }
@@ -600,7 +619,7 @@ export default function App() {
 
   // Auth & User State
   const [dbReady, setDbReady] = useState(false);
-  const [currentUser, setCurrentUser] = useState(null); // { id, role: 'instructor' | 'pupil', name, email, ... }
+  const [currentUser, setCurrentUser] = useState(null);
 
   // Top-level Auth Screen: 'signin' | 'signup'
   const [authScreen, setAuthScreen] = useState('signin');
@@ -649,6 +668,9 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [schoolSettings, setSchoolSettings] = useState({
     hourlyRate: 38,
+    rate1h: 38,
+    rate15h: 57,
+    rate2h: 76,
     block10Rate: 360,
     rotaUrl: `https://calendar.google.com/calendar/ical/${encodeURIComponent(
       DEFAULT_ROTA_CALENDAR_ID
@@ -668,8 +690,8 @@ export default function App() {
   });
 
   // Navigation Tabs
-  const [instructorTab, setInstructorTab] = useState('home'); // 'home' | 'diary' | 'pupils' | 'messages' | 'settings'
-  const [pupilTab, setPupilTab] = useState('book'); // 'book' | 'diary' | 'syllabus' | 'messages' | 'profile'
+  const [instructorTab, setInstructorTab] = useState('home');
+  const [pupilTab, setPupilTab] = useState('book');
 
   // Toast Notification
   const [toast, setToast] = useState(null);
@@ -684,7 +706,7 @@ export default function App() {
   // FIREBASE ANONYMOUS AUTH & REAL-TIME LISTENERS
   // ============================================================================
   useEffect(() => {
-    if (isPreviewDemoMode || !auth) {
+    if (!hasFirebaseKey || !auth) {
       setDbReady(true);
       return;
     }
@@ -693,7 +715,8 @@ export default function App() {
         try {
           await signInAnonymously(auth);
         } catch (err) {
-          console.warn('Firebase auth skipped:', err?.message || err);
+          console.warn('Firebase anonymous auth fallback:', err?.message || err);
+        } finally {
           setDbReady(true);
         }
       } else {
@@ -717,7 +740,7 @@ export default function App() {
 
   // Handle Stripe Checkout return query params (?payment=success&lessonIds=...)
   useEffect(() => {
-    if (!dbReady || isPreviewDemoMode || !db) return;
+    if (!dbReady || !db) return;
     const params = new URLSearchParams(window.location.search);
     const paymentStatus = params.get('payment');
     const lessonIdsParam = params.get('lessonIds');
@@ -744,9 +767,9 @@ export default function App() {
     }
   }, [dbReady]);
 
-  // Subscribe to Firestore collections
+  // Subscribe to Firestore collections (runs whenever db is initialized)
   useEffect(() => {
-    if (!dbReady || isPreviewDemoMode || !db) return;
+    if (!dbReady || !db) return;
 
     const unsubPupils = onSnapshot(collection(db, 'pupils'), (snap) => {
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -810,7 +833,22 @@ export default function App() {
       doc(db, 'settings', 'schoolConfig'),
       (snap) => {
         if (snap.exists()) {
-          setSchoolSettings((prev) => ({ ...prev, ...snap.data() }));
+          const data = snap.data();
+          const base1h = Number(data.rate1h ?? data.hourlyRate ?? 38);
+          setSchoolSettings((prev) => ({
+            ...prev,
+            ...data,
+            hourlyRate: base1h,
+            rate1h: base1h,
+            rate15h:
+              data.rate15h !== undefined && data.rate15h !== ''
+                ? Number(data.rate15h)
+                : Math.round(base1h * 1.5 * 100) / 100,
+            rate2h:
+              data.rate2h !== undefined && data.rate2h !== ''
+                ? Number(data.rate2h)
+                : Math.round(base1h * 2 * 100) / 100,
+          }));
         }
       }
     );
@@ -832,10 +870,10 @@ export default function App() {
   const syncRotaFromUrl = async (urlOverride, silent = false) => {
     const targetUrl = (urlOverride || schoolSettings.rotaUrl || '').trim();
     if (!targetUrl) return;
-    if (isPreviewDemoMode) {
+    if (!hasFirebaseKey) {
       if (!silent) {
         showToast(
-          'Rota sync is paused in local preview mode—active on live deployment.',
+          'Rota sync is paused without Firebase env keys—active on live deployment.',
           'info'
         );
       }
@@ -1147,6 +1185,7 @@ export default function App() {
       return;
     }
 
+    const default1h = Number(schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38);
     const newPupilData = {
       name: regName.trim(),
       email: cleanEmail,
@@ -1156,7 +1195,7 @@ export default function App() {
       transmission: regTransmission,
       password: regPassword,
       pin: regPin.trim() || '',
-      hourlyRate: Number(schoolSettings.hourlyRate || 38),
+      hourlyRate: default1h,
       blockHoursRemaining: 0,
       licenceNumber: '',
       licenceExpiry: '',
@@ -1172,7 +1211,7 @@ export default function App() {
 
     try {
       let createdId = `pupil-${Date.now()}`;
-      if (db && !isPreviewDemoMode) {
+      if (db) {
         const docRef = await addDoc(collection(db, 'pupils'), newPupilData);
         createdId = docRef.id;
       } else {
@@ -1227,7 +1266,7 @@ export default function App() {
 
     try {
       let createdId = `inst-${Date.now()}`;
-      if (db && !isPreviewDemoMode) {
+      if (db) {
         const ref = await addDoc(collection(db, 'instructors'), newInstPayload);
         createdId = ref.id;
       } else {
@@ -1272,7 +1311,7 @@ export default function App() {
     };
 
     try {
-      if (db && !isPreviewDemoMode) {
+      if (db) {
         await updateDoc(doc(db, 'pupils', currentUser.id), updates);
         if (cleanCode) {
           await addDoc(collection(db, 'messages'), {
@@ -1317,9 +1356,12 @@ export default function App() {
   }) => {
     if (!currentUser || currentUser.role !== 'pupil') return;
 
-    const rate = Number(currentUser.hourlyRate || schoolSettings.hourlyRate || 38);
     const hoursPerLesson = durationMinutes / 60;
-    const pricePerLesson = Math.round(rate * hoursPerLesson * 100) / 100;
+    const pricePerLesson = getLessonPriceForDuration({
+      durationMinutes,
+      pupil: currentUser,
+      schoolSettings,
+    });
 
     for (const dStr of datesList) {
       const slots = computeSlotAvailability({
@@ -1379,7 +1421,7 @@ export default function App() {
         createdAt: new Date().toISOString(),
       };
 
-      if (db && !isPreviewDemoMode) {
+      if (db) {
         const ref = await addDoc(collection(db, 'lessons'), lessonPayload);
         createdIds.push(ref.id);
       } else {
@@ -1392,7 +1434,7 @@ export default function App() {
     }
 
     if (paymentChoice === 'block_credit') {
-      if (db && !isPreviewDemoMode) {
+      if (db) {
         await updateDoc(doc(db, 'pupils', currentUser.id), {
           blockHoursRemaining: remainingCredits,
         });
@@ -1475,8 +1517,7 @@ export default function App() {
         lesson.paymentMethod === 'block_credit' &&
         !isWithin48Hrs &&
         lesson.pupilId &&
-        db &&
-        !isPreviewDemoMode
+        db
       ) {
         const pupilObj = pupils.find((p) => p.id === lesson.pupilId);
         if (pupilObj) {
@@ -1502,7 +1543,7 @@ export default function App() {
           : 'Cancelled (>48h Notice)',
       };
 
-      if (db && !isPreviewDemoMode) {
+      if (db) {
         await updateDoc(doc(db, 'lessons', lesson.id), updates);
       } else {
         setLessons((prev) =>
@@ -1511,11 +1552,15 @@ export default function App() {
       }
 
       if (isWithin48Hrs) {
+        const fallbackFee = getLessonPriceForDuration({
+          durationMinutes: Number(lesson.durationMinutes || 60),
+          schoolSettings,
+        });
         showToast(
           lesson.paid
             ? 'Lesson cancelled within 48 hours. As per T&Cs, the online payment is non-refundable.'
             : `Lesson cancelled within 48 hours. £${Number(
-                lesson.price || 38
+                lesson.price || fallbackFee
               ).toFixed(
                 2
               )} is owed and will be collected at the start of your next lesson (effectively paying for 2 lessons).`,
@@ -1579,7 +1624,6 @@ export default function App() {
           </div>
 
           <div className="p-6">
-            {/* Top Switcher: Sign In vs Sign Up */}
             <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-xl mb-5 text-xs font-extrabold">
               <button
                 type="button"
@@ -1607,7 +1651,6 @@ export default function App() {
 
             {authScreen === 'signin' ? (
               <div className="space-y-4">
-                {/* Sign-In Method Selector: Password | PIN | Biometrics */}
                 <div>
                   <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1.5">
                     Choose Sign-In Method (Pupils & Instructors)
@@ -2208,7 +2251,6 @@ export default function App() {
     <div className="min-h-screen bg-slate-100 text-slate-900 pb-20">
       {toast && <ToastBanner toast={toast} onClose={() => setToast(null)} />}
 
-      {/* Top Navigation Header */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
         <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -2237,7 +2279,6 @@ export default function App() {
           </button>
         </div>
 
-        {/* Navigation Tabs */}
         <div className="max-w-6xl mx-auto px-4 flex gap-1 overflow-x-auto border-t border-slate-100 py-1.5">
           {currentUser.role === 'instructor' ? (
             <>
@@ -2311,7 +2352,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content Area */}
       <main className="max-w-6xl mx-auto px-4 py-6">
         {currentUser.role === 'instructor' ? (
           <>
@@ -2658,7 +2698,7 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
   );
 
   useEffect(() => {
-    if (!db || isPreviewDemoMode) return;
+    if (!db) return;
     threadMessages.forEach((m) => {
       if (
         currentUser.role === 'instructor' &&
@@ -2801,7 +2841,6 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
   );
   const [quickPin, setQuickPin] = useState(currentUser.pin || '');
 
-  // Alternative Pick-Up / Drop-Off Locations
   const [locLabel, setLocLabel] = useState('');
   const [locAddress, setLocAddress] = useState('');
   const [locPostcode, setLocPostcode] = useState('PO19');
@@ -2809,7 +2848,7 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
   const handleSaveLicence = async (sendToInstructor = false) => {
     const cleanNum = licenceNumber.trim().toUpperCase();
     const cleanCode = dvlaCheckCode.trim().toUpperCase();
-    if (db && !isPreviewDemoMode) {
+    if (db) {
       await updateDoc(doc(db, 'pupils', currentUser.id), {
         licenceNumber: cleanNum,
         licenceExpiry,
@@ -2818,7 +2857,7 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
       });
     }
 
-    if (sendToInstructor && cleanCode && db && !isPreviewDemoMode) {
+    if (sendToInstructor && cleanCode && db) {
       await addDoc(collection(db, 'messages'), {
         pupilId: currentUser.id,
         pupilName: currentUser.name,
@@ -2841,7 +2880,7 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
       showToast('PIN must be 4 digits.', 'error');
       return;
     }
-    if (db && !isPreviewDemoMode) {
+    if (db) {
       await updateDoc(doc(db, 'pupils', currentUser.id), {
         pin: quickPin.trim(),
       });
@@ -2852,7 +2891,7 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
   const handleEnableBiometrics = async () => {
     try {
       const credId = await enrollDeviceBiometric(currentUser);
-      if (db && !isPreviewDemoMode) {
+      if (db) {
         await updateDoc(doc(db, 'pupils', currentUser.id), {
           biometricCredentialId: credId,
         });
@@ -3301,12 +3340,22 @@ function InstructorHomeView({
       </div>
 
       <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-extrabold text-slate-900">
             Upcoming Driving Lessons
           </h2>
           <span className="text-xs font-semibold text-slate-500">
-            Rate: £{schoolSettings.hourlyRate || 38}/hr
+            1h: £{Number(schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38)} •
+            1.5h: £
+            {Number(
+              schoolSettings.rate15h ??
+                (schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38) * 1.5
+            )}{' '}
+            • 2h: £
+            {Number(
+              schoolSettings.rate2h ??
+                (schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38) * 2
+            )}
           </span>
         </div>
 
@@ -3488,13 +3537,11 @@ function GoogleStyleDiaryView({
       showToast('Please select a pupil first.', 'error');
       return;
     }
-    const hrs = manualDuration / 60;
-    const price =
-      Math.round(
-        Number(pupilObj.hourlyRate || schoolSettings.hourlyRate || 38) *
-          hrs *
-          100
-      ) / 100;
+    const price = getLessonPriceForDuration({
+      durationMinutes: manualDuration,
+      pupil: pupilObj,
+      schoolSettings,
+    });
     await addDoc(collection(db, 'lessons'), {
       pupilId: pupilObj.id,
       pupilName: pupilObj.name,
@@ -3513,7 +3560,9 @@ function GoogleStyleDiaryView({
       createdAt: new Date().toISOString(),
     });
     showToast(
-      `Added lesson for ${pupilObj.name} on ${formatReadableDate(selectedDate)}.`
+      `Added lesson for ${pupilObj.name} (£${price.toFixed(
+        2
+      )}) on ${formatReadableDate(selectedDate)}.`
     );
   };
 
@@ -3772,9 +3821,33 @@ function GoogleStyleDiaryView({
                 onChange={(e) => setManualDuration(Number(e.target.value))}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
               >
-                <option value={60}>1 Hour</option>
-                <option value={90}>1.5 Hours</option>
-                <option value={120}>2 Hours</option>
+                <option value={60}>
+                  1 Hour (£
+                  {getLessonPriceForDuration({
+                    durationMinutes: 60,
+                    pupil: pupils.find((p) => p.id === manualPupilId),
+                    schoolSettings,
+                  }).toFixed(2)}
+                  )
+                </option>
+                <option value={90}>
+                  1.5 Hours (£
+                  {getLessonPriceForDuration({
+                    durationMinutes: 90,
+                    pupil: pupils.find((p) => p.id === manualPupilId),
+                    schoolSettings,
+                  }).toFixed(2)}
+                  )
+                </option>
+                <option value={120}>
+                  2 Hours (£
+                  {getLessonPriceForDuration({
+                    durationMinutes: 120,
+                    pupil: pupils.find((p) => p.id === manualPupilId),
+                    schoolSettings,
+                  }).toFixed(2)}
+                  )
+                </option>
               </select>
             </div>
           </div>
@@ -3801,7 +3874,9 @@ function InstructorPupilsDirectoryView({
   showToast,
 }) {
   const [selectedPupilId, setSelectedPupilId] = useState(pupils[0]?.id || '');
-  const [customRateInput, setCustomRateInput] = useState('');
+  const [custom1hInput, setCustom1hInput] = useState('');
+  const [custom15hInput, setCustom15hInput] = useState('');
+  const [custom2hInput, setCustom2hInput] = useState('');
 
   useEffect(() => {
     if (!selectedPupilId && pupils.length > 0) {
@@ -3813,11 +3888,35 @@ function InstructorPupilsDirectoryView({
 
   useEffect(() => {
     if (activePupil) {
-      setCustomRateInput(
-        String(activePupil.hourlyRate ?? schoolSettings.hourlyRate ?? 38)
+      setCustom1hInput(
+        String(
+          getLessonPriceForDuration({
+            durationMinutes: 60,
+            pupil: activePupil,
+            schoolSettings,
+          })
+        )
+      );
+      setCustom15hInput(
+        String(
+          getLessonPriceForDuration({
+            durationMinutes: 90,
+            pupil: activePupil,
+            schoolSettings,
+          })
+        )
+      );
+      setCustom2hInput(
+        String(
+          getLessonPriceForDuration({
+            durationMinutes: 120,
+            pupil: activePupil,
+            schoolSettings,
+          })
+        )
       );
     }
-  }, [activePupil, schoolSettings.hourlyRate]);
+  }, [activePupil, schoolSettings]);
 
   const pupilLessons = useMemo(
     () =>
@@ -3836,13 +3935,20 @@ function InstructorPupilsDirectoryView({
     });
   };
 
-  const handleSavePupilRate = async () => {
+  const handleSavePupilRates = async () => {
     if (!db || !activePupil) return;
-    const rate = Math.max(10, Number(customRateInput) || 38);
+    const r1 = Math.max(1, Number(custom1hInput) || 38);
+    const r15 = Math.max(1, Number(custom15hInput) || 57);
+    const r2 = Math.max(1, Number(custom2hInput) || 76);
     await updateDoc(doc(db, 'pupils', activePupil.id), {
-      hourlyRate: rate,
+      hourlyRate: r1,
+      customRate1h: r1,
+      customRate15h: r15,
+      customRate2h: r2,
     });
-    showToast(`Updated ${activePupil.name}'s hourly rate to £${rate}/hr.`);
+    showToast(
+      `Updated ${activePupil.name}'s rates (1h: £${r1}, 1.5h: £${r15}, 2h: £${r2}).`
+    );
   };
 
   const handleToggleLicenceVerified = async () => {
@@ -3945,23 +4051,53 @@ function InstructorPupilsDirectoryView({
 
             <div className="space-y-2">
               <p className="font-bold uppercase text-slate-400">
-                Pupil Hourly Rate (£)
+                Pupil Lesson Rates (£)
               </p>
-              <div className="flex items-center gap-2">
-                <input
-                  type="number"
-                  value={customRateInput}
-                  onChange={(e) => setCustomRateInput(e.target.value)}
-                  className="w-24 px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-bold text-sm"
-                />
-                <button
-                  type="button"
-                  onClick={handleSavePupilRate}
-                  className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold"
-                >
-                  Save Rate
-                </button>
+              <div className="grid grid-cols-3 gap-1.5">
+                <div>
+                  <span className="block text-[10px] font-bold text-slate-500">
+                    1 Hr
+                  </span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={custom1hInput}
+                    onChange={(e) => setCustom1hInput(e.target.value)}
+                    className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-xs"
+                  />
+                </div>
+                <div>
+                  <span className="block text-[10px] font-bold text-slate-500">
+                    1.5 Hrs
+                  </span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={custom15hInput}
+                    onChange={(e) => setCustom15hInput(e.target.value)}
+                    className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-xs"
+                  />
+                </div>
+                <div>
+                  <span className="block text-[10px] font-bold text-slate-500">
+                    2 Hrs
+                  </span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={custom2hInput}
+                    onChange={(e) => setCustom2hInput(e.target.value)}
+                    className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-xs"
+                  />
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={handleSavePupilRates}
+                className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold"
+              >
+                Save Pupil Rates
+              </button>
               <p className="text-slate-500">
                 Block Hours Remaining:{' '}
                 <strong>
@@ -4024,8 +4160,13 @@ function InstructorSettingsView({
   syncRotaFromUrl,
   showToast,
 }) {
-  const [hourlyRate, setHourlyRate] = useState(
-    String(schoolSettings.hourlyRate ?? 38)
+  const initial1h = Number(schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38);
+  const [rate1h, setRate1h] = useState(String(initial1h));
+  const [rate15h, setRate15h] = useState(
+    String(schoolSettings.rate15h ?? Math.round(initial1h * 1.5 * 100) / 100)
+  );
+  const [rate2h, setRate2h] = useState(
+    String(schoolSettings.rate2h ?? Math.round(initial1h * 2 * 100) / 100)
   );
   const [block10Rate, setBlock10Rate] = useState(
     String(schoolSettings.block10Rate ?? 360)
@@ -4046,19 +4187,29 @@ function InstructorSettingsView({
   const handleSaveSettings = async (e) => {
     e.preventDefault();
     if (!db) return;
+    const clean1h = Number(rate1h) || 38;
+    const clean15h = Number(rate15h) || Math.round(clean1h * 1.5 * 100) / 100;
+    const clean2h = Number(rate2h) || Math.round(clean1h * 2 * 100) / 100;
+    const cleanBlock10 = Number(block10Rate) || 360;
+
     await setDoc(
       doc(db, 'settings', 'schoolConfig'),
       {
         ...schoolSettings,
-        hourlyRate: Number(hourlyRate) || 38,
-        block10Rate: Number(block10Rate) || 360,
+        hourlyRate: clean1h,
+        rate1h: clean1h,
+        rate15h: clean15h,
+        rate2h: clean2h,
+        block10Rate: cleanBlock10,
         rotaUrl: rotaUrl.trim(),
         termsText,
         stripeLinks,
       },
       { merge: true }
     );
-    showToast('School settings saved.');
+    showToast(
+      `Lesson pricing saved (1h: £${clean1h}, 1.5h: £${clean15h}, 2h: £${clean2h}, 10-Block: £${cleanBlock10}).`
+    );
   };
 
   const handleSaveInstructorSecurity = async () => {
@@ -4066,7 +4217,7 @@ function InstructorSettingsView({
       showToast('PIN must be 4 digits.', 'error');
       return;
     }
-    if (db && !isPreviewDemoMode && currentUser?.id) {
+    if (db && currentUser?.id) {
       await updateDoc(doc(db, 'instructors', currentUser.id), {
         pin: instPin.trim(),
       });
@@ -4077,7 +4228,7 @@ function InstructorSettingsView({
   const handleEnableInstructorBiometrics = async () => {
     try {
       const credId = await enrollDeviceBiometric(currentUser);
-      if (db && !isPreviewDemoMode && currentUser?.id) {
+      if (db && currentUser?.id) {
         await updateDoc(doc(db, 'instructors', currentUser.id), {
           biometricCredentialId: credId,
         });
@@ -4158,29 +4309,60 @@ function InstructorSettingsView({
       </div>
 
       <form onSubmit={handleSaveSettings} className="space-y-6">
-        {/* Pricing */}
+        {/* Separate Pricing for 1hr, 1.5hr, 2hr & 10-Hour Block */}
         <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-          <h2 className="text-lg font-extrabold text-slate-900">
-            Lesson Pricing
-          </h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <h2 className="text-lg font-extrabold text-slate-900">
+              Lesson & Block Booking Rates
+            </h2>
+            <p className="text-xs text-slate-500">
+              Set individual prices for 1-hour, 1.5-hour, and 2-hour lessons, plus your 10-hour block rate.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                Standard Hourly Rate (£)
+                1-Hour Lesson (£)
               </label>
               <input
                 type="number"
-                value={hourlyRate}
-                onChange={(e) => setHourlyRate(e.target.value)}
+                step="0.5"
+                value={rate1h}
+                onChange={(e) => setRate1h(e.target.value)}
                 className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
               />
             </div>
             <div>
               <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                10-Hour Block Price (£)
+                1.5-Hour Lesson (£)
               </label>
               <input
                 type="number"
+                step="0.5"
+                value={rate15h}
+                onChange={(e) => setRate15h(e.target.value)}
+                className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                2-Hour Lesson (£)
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                value={rate2h}
+                onChange={(e) => setRate2h(e.target.value)}
+                className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                10-Hour Block Rate (£)
+              </label>
+              <input
+                type="number"
+                step="0.5"
                 value={block10Rate}
                 onChange={(e) => setBlock10Rate(e.target.value)}
                 className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
@@ -4384,11 +4566,29 @@ function PupilBookingView({
     }
   }, [availableSlots, selectedTime]);
 
-  const hourlyRate = Number(
-    currentUser.hourlyRate || schoolSettings.hourlyRate || 38
-  );
+  const rate1h = getLessonPriceForDuration({
+    durationMinutes: 60,
+    pupil: currentUser,
+    schoolSettings,
+  });
+  const rate15h = getLessonPriceForDuration({
+    durationMinutes: 90,
+    pupil: currentUser,
+    schoolSettings,
+  });
+  const rate2h = getLessonPriceForDuration({
+    durationMinutes: 120,
+    pupil: currentUser,
+    schoolSettings,
+  });
+  const block10Price = Number(schoolSettings.block10Rate ?? 360);
+
   const hoursPerLesson = durationMinutes / 60;
-  const pricePerLesson = Math.round(hourlyRate * hoursPerLesson * 100) / 100;
+  const pricePerLesson = getLessonPriceForDuration({
+    durationMinutes,
+    pupil: currentUser,
+    schoolSettings,
+  });
   const totalAmount = Math.round(pricePerLesson * repeatWeeks * 100) / 100;
   const hasEnoughBlockCredit =
     Number(currentUser.blockHoursRemaining || 0) >=
@@ -4439,8 +4639,10 @@ function PupilBookingView({
             Book a Driving Lesson
           </h2>
           <p className="text-xs text-slate-500">
-            Your rate: £{hourlyRate.toFixed(2)}/hr • Block credits remaining:{' '}
-            <strong>{Number(currentUser.blockHoursRemaining || 0)} hrs</strong>
+            Rates: 1hr £{rate1h.toFixed(2)} • 1.5hrs £{rate15h.toFixed(2)} •
+            2hrs £{rate2h.toFixed(2)} • 10-Hour Block £{block10Price.toFixed(2)}{' '}
+            (Credits remaining:{' '}
+            <strong>{Number(currentUser.blockHoursRemaining || 0)} hrs</strong>)
           </p>
         </div>
 
@@ -4467,13 +4669,9 @@ function PupilBookingView({
               onChange={(e) => setDurationMinutes(Number(e.target.value))}
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
             >
-              <option value={60}>1 Hour (£{hourlyRate.toFixed(2)})</option>
-              <option value={90}>
-                1.5 Hours (£{(hourlyRate * 1.5).toFixed(2)})
-              </option>
-              <option value={120}>
-                2 Hours (£{(hourlyRate * 2).toFixed(2)})
-              </option>
+              <option value={60}>1 Hour (£{rate1h.toFixed(2)})</option>
+              <option value={90}>1.5 Hours (£{rate15h.toFixed(2)})</option>
+              <option value={120}>2 Hours (£{rate2h.toFixed(2)})</option>
             </select>
           </div>
 
