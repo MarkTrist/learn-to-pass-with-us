@@ -1860,18 +1860,26 @@ export default function App() {
             lessonIds: createdLessons.map((l) => l.id).join(','),
             pupilName: pupil?.name || 'Pupil',
             pupilEmail: pupil?.email || '',
-            description:
-              createdLessons.length > 1
-                ? `${createdLessons.length} Driving Lessons (${pupil?.name || 'Pupil'})`
-                : `Driving Lesson (${dur} mins) — ${formatDisplayDate(items[0].date)} at ${items[0].startTime}`,
+            description: isBlock
+              ? `10-Lesson Block — ${schoolSettings.schoolName}`
+              : items.length > 1
+              ? `${items.length}x Driving Lessons — ${schoolSettings.schoolName}`
+              : `Driving Lesson (${dur} mins) — ${schoolSettings.schoolName}`,
             amountPence: Math.round(totalPricePounds * 100),
             originUrl: window.location.origin,
           }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data?.url) {
           window.location.href = data.url;
           return;
+        }
+        if (data?.error) {
+          console.error('Stripe Checkout API error:', res.status, data.error);
+          if (!staticLink) {
+            showToast(`Lesson booked! Stripe error: ${data.error}`, 'error');
+            return;
+          }
         }
       } catch (err) {
         console.warn('Stripe Checkout API unavailable, checking static Payment Link:', err);
@@ -1884,7 +1892,7 @@ export default function App() {
       }
 
       showToast(
-        'Lesson booked! Stripe Checkout is not active in this preview—set STRIPE_SECRET_KEY in Vercel or pay cash at your lesson.',
+        'Lesson booked! Stripe Checkout endpoint (/api/create-checkout-session) was not reached—ensure api/create-checkout-session.js is deployed on Vercel.',
         'error'
       );
       return;
