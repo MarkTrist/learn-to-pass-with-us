@@ -8,13 +8,11 @@ import {
   Settings,
   LogOut,
   Send,
-  ShieldCheck,
   Car,
   BookOpen,
   ChevronLeft,
   ChevronRight,
   RefreshCw,
-  MapPin,
   Eye,
   EyeOff,
   ExternalLink,
@@ -23,7 +21,7 @@ import {
   Lock,
   CalendarDays,
   Fingerprint,
-  KeyRound,
+  MessageSquare,
 } from 'lucide-react';
 import { initializeApp, getApps } from 'firebase/app';
 import {
@@ -40,6 +38,8 @@ import {
   getAuth,
   signInAnonymously,
   onAuthStateChanged,
+  GoogleAuthProvider,
+  signInWithPopup,
 } from 'firebase/auth';
 
 // ============================================================================
@@ -190,6 +190,15 @@ const DVSA_SYLLABUS_TOPICS = [
       { id: 'dual_carriageway', title: 'Dual Carriageway' },
     ],
   },
+];
+
+const SYLLABUS_LEVEL_LABELS = [
+  'Not started',
+  'Introduced',
+  'Under Full Instruction',
+  'Prompted',
+  'Seldom Prompted',
+  'Independent',
 ];
 
 // ============================================================================
@@ -373,7 +382,6 @@ async function enrollDeviceBiometric(user) {
   return credentialId;
 }
 
-// Parse .ics text into normalized shift/event objects
 function parseIcsEvents(icsText) {
   if (!icsText || typeof icsText !== 'string') return [];
   const unfolded = icsText.replace(/\r?\n[ \t]/g, '');
@@ -504,7 +512,6 @@ function computeSlotAvailability({
 
   const blockedIntervals = [];
 
-  // 1. Existing active driving lessons (+ 15 min travel buffer after)
   const sameDayLessons = lessons.filter(
     (l) =>
       l.date === dateStr &&
@@ -521,7 +528,6 @@ function computeSlotAvailability({
     });
   });
 
-  // 2. Connecteam / Work Rota shifts (+ 60 min commute buffer before & after)
   const sameDayShifts = rotaEvents.filter((r) => {
     if (!r || r.date !== dateStr) return false;
     if (/rest\s*day|day\s*off/i.test(r.title || '')) return false;
@@ -545,7 +551,6 @@ function computeSlotAvailability({
     }
   });
 
-  // 3. Personal unavailability blocks (+ 60 min buffer before & after timed blocks)
   unavailability
     .filter((u) => u.date === dateStr)
     .forEach((u) => {
@@ -597,7 +602,6 @@ function computeSlotAvailability({
 // MAIN APPLICATION COMPONENT
 // ============================================================================
 export default function App() {
-  // Enforce crisp light-mode form inputs even on dark-mode OS/browsers
   useEffect(() => {
     const styleId = 'ltpwu-force-light-inputs';
     if (!document.getElementById(styleId)) {
@@ -624,24 +628,19 @@ export default function App() {
     }
   }, []);
 
-  // Auth & User State
   const [dbReady, setDbReady] = useState(false);
   const [currentUser, setCurrentUser] = useState(null);
 
-  // Top-level Auth Screen: 'signin' | 'signup'
   const [authScreen, setAuthScreen] = useState('signin');
-  // Sign-In Method: 'password' | 'pin' | 'biometrics'
   const [signInMethod, setSignInMethod] = useState('password');
   const [signInEmail, setSignInEmail] = useState('');
   const [signInPassword, setSignInPassword] = useState('');
-  const [signInPin, setSignInPin] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [biometricBusy, setBiometricBusy] = useState(false);
+  const [googleAuthBusy, setGoogleAuthBusy] = useState(false);
 
-  // Sign-Up Role: 'pupil' | 'instructor'
   const [signUpRole, setSignUpRole] = useState('pupil');
 
-  // Pupil Sign-Up Fields
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPhone, setRegPhone] = useState('');
@@ -649,16 +648,12 @@ export default function App() {
   const [regPostcode, setRegPostcode] = useState('PO19');
   const [regTransmission, setRegTransmission] = useState('Manual');
   const [regPassword, setRegPassword] = useState('');
-  const [regPin, setRegPin] = useState('');
 
-  // Instructor Sign-Up Fields
   const [instRegName, setInstRegName] = useState('');
   const [instRegEmail, setInstRegEmail] = useState('');
   const [instRegAdiNumber, setInstRegAdiNumber] = useState('');
   const [instRegPassword, setInstRegPassword] = useState('');
-  const [instRegPin, setInstRegPin] = useState('');
 
-  // Pupil Onboarding Wizard State (Steps 1, 2, 3)
   const [onboardingStep, setOnboardingStep] = useState(1);
   const [obLicenceNumber, setObLicenceNumber] = useState('');
   const [obLicenceExpiry, setObLicenceExpiry] = useState('');
@@ -666,7 +661,6 @@ export default function App() {
   const [obCheckCode, setObCheckCode] = useState('');
   const [obAgreedTerms, setObAgreedTerms] = useState(false);
 
-  // Firestore Collections State
   const [pupils, setPupils] = useState([]);
   const [instructors, setInstructors] = useState([]);
   const [lessons, setLessons] = useState([]);
@@ -696,11 +690,9 @@ export default function App() {
     },
   });
 
-  // Navigation Tabs
   const [instructorTab, setInstructorTab] = useState('home');
   const [pupilTab, setPupilTab] = useState('book');
 
-  // Toast Notification
   const [toast, setToast] = useState(null);
   const showToast = (text, type = 'success') => {
     setToast({ text, type });
@@ -710,157 +702,80 @@ export default function App() {
   };
 
   // ============================================================================
-  // FIREBASE ANONYMOUS AUTH & REAL-TIME LISTENERS
+  // FIREBASE AUTH & FIRESTORE REAL-TIME SUBSCRIPTIONS
   // ============================================================================
   useEffect(() => {
-    if (!hasFirebaseKey || !auth) {
+    try {
+      const savedSession = localStorage.getItem('ltpwu_session_user');
+      if (savedSession) {
+        const parsed = JSON.parse(savedSession);
+        if (parsed && parsed.id && parsed.role) {
+          setCurrentUser(parsed);
+        }
+      }
+    } catch {
+      // ignore invalid session storage
+    }
+
+    if (!hasFirebaseKey || !auth || !db) {
       setDbReady(true);
       return;
     }
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      if (!user) {
-        try {
-          await signInAnonymously(auth);
-        } catch (err) {
-          console.warn('Firebase anonymous auth fallback:', err?.message || err);
-        } finally {
-          setDbReady(true);
+
+    let unsubPupils = () => {};
+    let unsubInstructors = () => {};
+    let unsubLessons = () => {};
+    let unsubRota = () => {};
+    let unsubUnavail = () => {};
+    let unsubMessages = () => {};
+    let unsubSettings = () => {};
+
+    const attachSnapshots = () => {
+      unsubPupils = onSnapshot(collection(db, 'pupils'), (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setPupils(list);
+      });
+      unsubInstructors = onSnapshot(collection(db, 'instructors'), (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setInstructors(list);
+      });
+      unsubLessons = onSnapshot(collection(db, 'lessons'), (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setLessons(list);
+      });
+      unsubRota = onSnapshot(collection(db, 'rotaEvents'), (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setRotaEvents(list);
+      });
+      unsubUnavail = onSnapshot(collection(db, 'unavailability'), (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setUnavailability(list);
+      });
+      unsubMessages = onSnapshot(collection(db, 'messages'), (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setMessages(list);
+      });
+      unsubSettings = onSnapshot(doc(db, 'settings', 'schoolConfig'), (docSnap) => {
+        if (docSnap.exists()) {
+          setSchoolSettings((prev) => ({ ...prev, ...docSnap.data() }));
         }
+      });
+      setDbReady(true);
+    };
+
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser) {
+        attachSnapshots();
       } else {
-        setDbReady(true);
+        signInAnonymously(auth).catch((err) => {
+          console.warn('Anonymous auth skipped, attaching snapshots:', err);
+          attachSnapshots();
+        });
       }
     });
-    return () => unsubAuth();
-  }, []);
-
-  // Restore saved session from localStorage
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem('ltpwu_session_user');
-      if (saved) {
-        setCurrentUser(JSON.parse(saved));
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
-
-  // Handle Stripe Checkout return query params (?payment=success&lessonIds=...)
-  useEffect(() => {
-    if (!dbReady || !db) return;
-    const params = new URLSearchParams(window.location.search);
-    const paymentStatus = params.get('payment');
-    const lessonIdsParam = params.get('lessonIds');
-    if (paymentStatus === 'success' && lessonIdsParam) {
-      const ids = lessonIdsParam.split(',').filter(Boolean);
-      Promise.all(
-        ids.map((id) =>
-          updateDoc(doc(db, 'lessons', id), {
-            paid: true,
-            paymentMethod: 'stripe_online',
-            paymentStatus: 'Paid Online (Stripe)',
-          }).catch(() => {})
-        )
-      ).then(() => {
-        showToast('Online payment confirmed! Your lesson is marked Paid Online.');
-        window.history.replaceState({}, document.title, window.location.pathname);
-      });
-    } else if (paymentStatus === 'cancelled') {
-      showToast(
-        'Online checkout was cancelled. Your slot is reserved as Pay Cash on Lesson.',
-        'info'
-      );
-      window.history.replaceState({}, document.title, window.location.pathname);
-    }
-  }, [dbReady]);
-
-  // Subscribe to Firestore collections (runs whenever db is initialized)
-  useEffect(() => {
-    if (!dbReady || !db) return;
-
-    const unsubPupils = onSnapshot(collection(db, 'pupils'), (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      setPupils(list);
-      setCurrentUser((prev) => {
-        if (prev?.role === 'pupil') {
-          const fresh = list.find((p) => p.id === prev.id);
-          if (fresh) {
-            const merged = { ...fresh, role: 'pupil' };
-            localStorage.setItem('ltpwu_session_user', JSON.stringify(merged));
-            return merged;
-          }
-        }
-        return prev;
-      });
-    });
-
-    const unsubInstructors = onSnapshot(collection(db, 'instructors'), (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      setInstructors(list);
-      setCurrentUser((prev) => {
-        if (prev?.role === 'instructor') {
-          const fresh = list.find((i) => i.id === prev.id);
-          if (fresh) {
-            const merged = { ...fresh, role: 'instructor' };
-            localStorage.setItem('ltpwu_session_user', JSON.stringify(merged));
-            return merged;
-          }
-        }
-        return prev;
-      });
-    });
-
-    const unsubLessons = onSnapshot(collection(db, 'lessons'), (snap) => {
-      setLessons(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-    });
-
-    const unsubRota = onSnapshot(collection(db, 'rotaEvents'), (snap) => {
-      setRotaEvents(
-        snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            ...data,
-            startMinutes: Number(data.startMinutes ?? 0),
-            endMinutes: Number(data.endMinutes ?? 0),
-          };
-        })
-      );
-    });
-
-    const unsubUnavail = onSnapshot(collection(db, 'unavailability'), (snap) => {
-      setUnavailability(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-    });
-
-    const unsubMessages = onSnapshot(collection(db, 'messages'), (snap) => {
-      setMessages(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-    });
-
-    const unsubSettings = onSnapshot(
-      doc(db, 'settings', 'schoolConfig'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          const base1h = Number(data.rate1h ?? data.hourlyRate ?? 38);
-          setSchoolSettings((prev) => ({
-            ...prev,
-            ...data,
-            hourlyRate: base1h,
-            rate1h: base1h,
-            rate15h:
-              data.rate15h !== undefined && data.rate15h !== ''
-                ? Number(data.rate15h)
-                : Math.round(base1h * 1.5 * 100) / 100,
-            rate2h:
-              data.rate2h !== undefined && data.rate2h !== ''
-                ? Number(data.rate2h)
-                : Math.round(base1h * 2 * 100) / 100,
-          }));
-        }
-      }
-    );
 
     return () => {
+      unsubAuth();
       unsubPupils();
       unsubInstructors();
       unsubLessons();
@@ -869,80 +784,109 @@ export default function App() {
       unsubMessages();
       unsubSettings();
     };
+  }, []);
+
+  // Keep active user synced with live Firestore profile changes
+  useEffect(() => {
+    if (!currentUser) return;
+    if (currentUser.role === 'pupil' && pupils.length > 0) {
+      const livePupil = pupils.find((p) => p.id === currentUser.id);
+      if (livePupil) {
+        setCurrentUser((prev) => ({ ...prev, ...livePupil, role: 'pupil' }));
+      }
+    } else if (currentUser.role === 'instructor' && instructors.length > 0) {
+      const liveInst = instructors.find((i) => i.id === currentUser.id);
+      if (liveInst) {
+        setCurrentUser((prev) => ({ ...prev, ...liveInst, role: 'instructor' }));
+      }
+    }
+  }, [pupils, instructors, currentUser?.id, currentUser?.role]);
+
+  // Handle Stripe Checkout return URL params (?payment=success&lessonIds=...)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !dbReady) return;
+    const params = new URLSearchParams(window.location.search);
+    const paymentState = params.get('payment');
+    const rawIds = params.get('lessonIds') || '';
+    if (!paymentState) return;
+
+    const ids = rawIds
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (paymentState === 'success' && ids.length > 0 && db) {
+      Promise.all(
+        ids.map((id) =>
+          updateDoc(doc(db, 'lessons', id), {
+            paid: true,
+            paymentMethod: 'stripe_online',
+            paymentStatus: 'Paid Online (Stripe)',
+          })
+        )
+      ).then(() => {
+        showToast('Online payment confirmed! Your lesson is marked as Paid.');
+      });
+    } else if (paymentState === 'cancelled') {
+      showToast(
+        'Online payment was not completed. You can pay cash at your lesson.',
+        'info'
+      );
+    }
+
+    const cleanUrl = window.location.pathname;
+    window.history.replaceState({}, document.title, cleanUrl);
   }, [dbReady]);
 
   // ============================================================================
-  // ROTA SYNC HELPER
+  // CONNECTEAM / WORK ROTA SYNC HELPER
   // ============================================================================
-  const syncRotaFromUrl = async (urlOverride, silent = false) => {
-    let targetUrl = (urlOverride || schoolSettings.rotaUrl || '').trim();
-    if (!targetUrl) {
-      if (!silent) showToast('Please enter your Connecteam / Google Calendar .ics URL first.', 'error');
+  const syncRotaFromUrl = async (rawUrl, silent = false) => {
+    const cleanInput = String(rawUrl || schoolSettings.rotaUrl || '').trim();
+    if (!cleanInput) {
+      if (!silent) showToast('Please enter a calendar .ics URL first.', 'error');
       return;
     }
 
-    if (!targetUrl.startsWith('http') && targetUrl.includes('@')) {
-      targetUrl = `https://calendar.google.com/calendar/ical/${encodeURIComponent(
-        targetUrl
+    let resolvedUrl = cleanInput;
+    if (!resolvedUrl.startsWith('http') && resolvedUrl.includes('@')) {
+      resolvedUrl = `https://calendar.google.com/calendar/ical/${encodeURIComponent(
+        resolvedUrl
       )}/public/basic.ics`;
     }
 
     try {
       let icsText = '';
-      let proxyErrorMsg = '';
-
-      // 1. Try Vercel serverless proxy (/api/sync-rota)
       try {
         const proxyRes = await fetch('/api/sync-rota', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: targetUrl }),
+          body: JSON.stringify({ url: resolvedUrl }),
         });
         if (proxyRes.ok) {
           icsText = await proxyRes.text();
         } else {
-          const errJson = await proxyRes.json().catch(() => ({}));
-          proxyErrorMsg = errJson?.error || `HTTP ${proxyRes.status}`;
-        }
-      } catch {
-        // Fallback below when testing outside Vercel
-      }
-
-      // 2. Fallback to AllOrigins CORS proxy if /api/sync-rota is not reachable
-      if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
-        try {
-          const corsRes = await fetch(
-            `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`
-          );
-          if (corsRes.ok) {
-            icsText = await corsRes.text();
+          const errData = await proxyRes.json().catch(() => ({}));
+          if (!silent && errData?.error) {
+            throw new Error(errData.error);
           }
-        } catch {
-          // ignore
         }
-      }
-
-      // 3. Direct fetch fallback
-      if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
-        try {
-          const directRes = await fetch(targetUrl);
-          if (directRes.ok) {
-            icsText = await directRes.text();
-          }
-        } catch {
-          // ignore
+      } catch (serverErr) {
+        if (!silent && serverErr?.message?.includes('HTTP')) {
+          throw serverErr;
+        }
+        const corsFallback = await fetch(
+          `https://api.allorigins.win/raw?url=${encodeURIComponent(resolvedUrl)}`
+        );
+        if (corsFallback.ok) {
+          icsText = await corsFallback.text();
         }
       }
 
       if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
-        if (!silent) {
-          showToast(
-            proxyErrorMsg ||
-              'Could not read calendar feed. Make sure you pasted the Secret/Public iCal (.ics) address from Google Calendar or Connecteam.',
-            'error'
-          );
-        }
-        return;
+        throw new Error(
+          'Could not read calendar feed. Ensure you are using your Google Calendar Secret iCal (.ics) URL.'
+        );
       }
 
       const parsed = parseIcsEvents(icsText);
@@ -960,35 +904,50 @@ export default function App() {
       }
 
       if (!silent) {
-        showToast(`Synced ${parsed.length} shift(s) from your work rota.`);
+        showToast(`Synced ${parsed.length} shift(s) from Connecteam / Calendar!`);
       }
     } catch (err) {
+      console.warn('Rota sync error:', err);
       if (!silent) {
-        console.warn('Rota sync failed:', err?.message || err);
-        showToast(`Rota sync failed: ${err?.message || 'Network error'}`, 'error');
+        showToast(
+          err?.message ||
+            'Could not sync rota URL. Try uploading your .ics file directly.',
+          'error'
+        );
       }
     }
   };
 
   // ============================================================================
-  // UNIFIED SIGN IN (Password, 4-Digit PIN, or Biometrics) & SIGN UP
+  // UNIFIED SIGN IN (Password, Biometrics, or Google) & SIGN UP
   // ============================================================================
   const completeUserSession = (userObj, role, welcomeMsg) => {
     const sessionUser = { ...userObj, role };
     setCurrentUser(sessionUser);
     localStorage.setItem('ltpwu_session_user', JSON.stringify(sessionUser));
     setSignInPassword('');
-    setSignInPin('');
     if (welcomeMsg) showToast(welcomeMsg);
   };
 
-  const handleUnifiedSignIn = (e) => {
-    e.preventDefault();
-    const cleanEmail = signInEmail.trim().toLowerCase();
+  const handleGoogleAuth = async (targetRole = 'pupil') => {
+    if (!auth) {
+      showToast('Firebase Authentication is not configured.', 'error');
+      return;
+    }
+    setGoogleAuthBusy(true);
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const result = await signInWithPopup(auth, provider);
+      const gUser = result.user;
+      const cleanEmail = (gUser?.email || '').trim().toLowerCase();
+      const displayName =
+        (gUser?.displayName || '').trim() ||
+        cleanEmail.split('@')[0] ||
+        'Portal User';
 
-    if (signInMethod === 'password') {
-      if (!cleanEmail || !signInPassword) {
-        showToast('Please enter your email address and password.', 'error');
+      if (!cleanEmail) {
+        showToast('Google account did not provide an email address.', 'error');
         return;
       }
 
@@ -996,10 +955,6 @@ export default function App() {
         (i) => (i.email || '').trim().toLowerCase() === cleanEmail
       );
       if (matchedInstructor) {
-        if (matchedInstructor.password !== signInPassword) {
-          showToast('Incorrect password. Please try again.', 'error');
-          return;
-        }
         completeUserSession(
           matchedInstructor,
           'instructor',
@@ -1011,73 +966,152 @@ export default function App() {
       const matchedPupil = pupils.find(
         (p) => (p.email || '').trim().toLowerCase() === cleanEmail
       );
-      if (!matchedPupil) {
-        showToast(
-          'No account found with that email address. Please sign up first.',
-          'error'
+      if (matchedPupil) {
+        completeUserSession(
+          matchedPupil,
+          'pupil',
+          `Welcome back, ${matchedPupil.name}!`
         );
         return;
       }
-      if (matchedPupil.password && matchedPupil.password !== signInPassword) {
-        showToast('Incorrect password. Please try again.', 'error');
-        return;
+
+      if (targetRole === 'instructor') {
+        const newInstPayload = {
+          name: displayName,
+          email: cleanEmail,
+          adiNumber: '',
+          authProvider: 'google',
+          createdAt: new Date().toISOString(),
+        };
+        let createdId = `inst-${Date.now()}`;
+        if (db) {
+          const ref = await addDoc(collection(db, 'instructors'), newInstPayload);
+          createdId = ref.id;
+        } else {
+          setInstructors((prev) => [
+            ...prev,
+            { id: createdId, ...newInstPayload },
+          ]);
+        }
+        completeUserSession(
+          { id: createdId, ...newInstPayload },
+          'instructor',
+          `Instructor account created with Google! Welcome, ${displayName}.`
+        );
+      } else {
+        const default1h = Number(
+          schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38
+        );
+        const newPupilData = {
+          name: displayName,
+          email: cleanEmail,
+          phone: gUser?.phoneNumber || '',
+          pickupAddress: '',
+          postcode: 'PO19',
+          transmission: 'Manual',
+          authProvider: 'google',
+          hourlyRate: default1h,
+          blockHoursRemaining: 0,
+          licenceNumber: '',
+          licenceExpiry: '',
+          wearsGlasses: false,
+          dvlaCheckCode: '',
+          licenceVerified: false,
+          termsAccepted: false,
+          onboardingCompleted: false,
+          syllabusProgress: {},
+          savedLocations: [],
+          createdAt: new Date().toISOString(),
+        };
+        let createdId = `pupil-${Date.now()}`;
+        if (db) {
+          const docRef = await addDoc(collection(db, 'pupils'), newPupilData);
+          createdId = docRef.id;
+        } else {
+          setPupils((prev) => [...prev, { id: createdId, ...newPupilData }]);
+        }
+        setOnboardingStep(1);
+        completeUserSession(
+          { id: createdId, ...newPupilData },
+          'pupil',
+          'Signed up with Google! Complete the 3 quick steps to start booking.'
+        );
       }
-      completeUserSession(
-        matchedPupil,
-        'pupil',
-        `Welcome back, ${matchedPupil.name}!`
-      );
+    } catch (err) {
+      if (err?.code !== 'auth/popup-closed-by-user') {
+        console.error('Google sign-in error:', err);
+        showToast(
+          err?.message ||
+            'Could not complete Google Sign-In. Ensure Google provider is enabled in Firebase Auth.',
+          'error'
+        );
+      }
+    } finally {
+      setGoogleAuthBusy(false);
+    }
+  };
+
+  const handleUnifiedSignIn = (e) => {
+    e.preventDefault();
+    const cleanEmail = signInEmail.trim().toLowerCase();
+
+    if (!cleanEmail || !signInPassword) {
+      showToast('Please enter your email address and password.', 'error');
       return;
     }
 
-    if (signInMethod === 'pin') {
-      const cleanPin = signInPin.trim();
-      if (!/^\d{4}$/.test(cleanPin)) {
-        showToast('Please enter your 4-digit PIN.', 'error');
-        return;
-      }
-
-      const instMatches = instructors.filter((i) => {
-        const emailOk =
-          !cleanEmail || (i.email || '').trim().toLowerCase() === cleanEmail;
-        return emailOk && String(i.pin || '') === cleanPin;
-      });
-      const pupilMatches = pupils.filter((p) => {
-        const emailOk =
-          !cleanEmail || (p.email || '').trim().toLowerCase() === cleanEmail;
-        return emailOk && String(p.pin || '') === cleanPin;
-      });
-
-      const totalMatches = instMatches.length + pupilMatches.length;
-      if (totalMatches === 0) {
+    const matchedInstructor = instructors.find(
+      (i) => (i.email || '').trim().toLowerCase() === cleanEmail
+    );
+    if (matchedInstructor) {
+      if (
+        matchedInstructor.authProvider === 'google' &&
+        !matchedInstructor.password
+      ) {
         showToast(
-          'No account matched that 4-digit PIN. Check your email or PIN.',
-          'error'
-        );
-        return;
-      }
-      if (totalMatches > 1 && !cleanEmail) {
-        showToast(
-          'More than one user has that PIN — enter your email address above as well.',
+          'This account uses Google Sign-In. Please tap "Continue with Google" below.',
           'info'
         );
         return;
       }
-
-      if (instMatches.length === 1) {
-        completeUserSession(
-          instMatches[0],
-          'instructor',
-          `Signed in with PIN as ${instMatches[0].name}.`
-        );
-      } else {
-        completeUserSession(
-          pupilMatches[0],
-          'pupil',
-          `Welcome back, ${pupilMatches[0].name}!`
-        );
+      if (matchedInstructor.password !== signInPassword) {
+        showToast('Incorrect password. Please try again.', 'error');
+        return;
       }
+      completeUserSession(
+        matchedInstructor,
+        'instructor',
+        `Welcome back, ${matchedInstructor.name}!`
+      );
+      return;
     }
+
+    const matchedPupil = pupils.find(
+      (p) => (p.email || '').trim().toLowerCase() === cleanEmail
+    );
+    if (!matchedPupil) {
+      showToast(
+        'No account found with that email address. Please sign up first.',
+        'error'
+      );
+      return;
+    }
+    if (matchedPupil.authProvider === 'google' && !matchedPupil.password) {
+      showToast(
+        'This account uses Google Sign-In. Please tap "Continue with Google" below.',
+        'info'
+      );
+      return;
+    }
+    if (matchedPupil.password && matchedPupil.password !== signInPassword) {
+      showToast('Incorrect password. Please try again.', 'error');
+      return;
+    }
+    completeUserSession(
+      matchedPupil,
+      'pupil',
+      `Welcome back, ${matchedPupil.name}!`
+    );
   };
 
   const handleBiometricSignIn = async () => {
@@ -1115,7 +1149,7 @@ export default function App() {
     const credId = targetUser?.biometricCredentialId || savedBio?.credentialId;
     if (!credId) {
       showToast(
-        'Biometrics is not set up on this device yet. Sign in with your password or PIN once, then tap "Enable Biometrics" in your profile/settings.',
+        'Biometrics is not set up on this device yet. Sign in with your password or Google once, then tap "Enable Biometrics" in your settings.',
         'info'
       );
       return;
@@ -1192,10 +1226,6 @@ export default function App() {
       showToast('Please complete all required fields.', 'error');
       return;
     }
-    if (regPin && !/^\d{4}$/.test(regPin.trim())) {
-      showToast('Quick-login PIN must be 4 digits (e.g. 1234).', 'error');
-      return;
-    }
     if (!isPostcodeCovered(regPostcode)) {
       showToast(
         `Sorry, we currently cover ${COVERED_POSTCODES.join(', ')}.`,
@@ -1227,7 +1257,6 @@ export default function App() {
       postcode: regPostcode,
       transmission: regTransmission,
       password: regPassword,
-      pin: regPin.trim() || '',
       hourlyRate: default1h,
       blockHoursRemaining: 0,
       licenceNumber: '',
@@ -1269,10 +1298,6 @@ export default function App() {
       showToast('Please enter your name, email, and password.', 'error');
       return;
     }
-    if (instRegPin && !/^\d{4}$/.test(instRegPin.trim())) {
-      showToast('Quick-login PIN must be 4 digits.', 'error');
-      return;
-    }
     const alreadyExists =
       instructors.some(
         (i) => (i.email || '').trim().toLowerCase() === cleanEmail
@@ -1293,7 +1318,6 @@ export default function App() {
       email: cleanEmail,
       adiNumber: instRegAdiNumber.trim().toUpperCase(),
       password: instRegPassword,
-      pin: instRegPin.trim() || '',
       createdAt: new Date().toISOString(),
     };
 
@@ -1320,10 +1344,8 @@ export default function App() {
     setCurrentUser(null);
     localStorage.removeItem('ltpwu_session_user');
     setSignInPassword('');
-    setSignInPin('');
   };
 
-  // Complete 3-Step Pupil Onboarding Wizard
   const handleCompleteOnboarding = async () => {
     if (!currentUser || currentUser.role !== 'pupil') return;
     if (!obAgreedTerms) {
@@ -1539,7 +1561,6 @@ export default function App() {
     );
   };
 
-  // Cancel Lesson with 48-Hour Late Cancellation Enforcement
   const handleCancelLesson = async (lesson, cancelledByRole = 'pupil') => {
     if (!lesson) return;
     const hrsLeft = hoursUntilLesson(lesson.date, lesson.startTime);
@@ -1608,7 +1629,6 @@ export default function App() {
     }
   };
 
-  // Unread messages badge
   const unreadMessagesCount = useMemo(() => {
     if (!currentUser) return 0;
     if (currentUser.role === 'instructor') {
@@ -1637,7 +1657,6 @@ export default function App() {
     );
   }
 
-  // UNIFIED SIGN IN / SIGN UP SCREEN
   if (!currentUser) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 flex flex-col items-center justify-center p-4">
@@ -1652,7 +1671,7 @@ export default function App() {
               Learn To Pass With Us
             </h1>
             <p className="text-blue-100 text-sm mt-1">
-              Chichester & West Sussex Driving School Portal
+              Driving School Portal
             </p>
           </div>
 
@@ -1684,11 +1703,31 @@ export default function App() {
 
             {authScreen === 'signin' ? (
               <div className="space-y-4">
+                <button
+                  type="button"
+                  disabled={googleAuthBusy}
+                  onClick={() => handleGoogleAuth('pupil')}
+                  className="w-full py-3 px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-bold text-sm shadow-sm transition flex items-center justify-center gap-2.5"
+                >
+                  <GoogleLogoIcon />
+                  {googleAuthBusy
+                    ? 'Connecting to Google...'
+                    : 'Continue with Google'}
+                </button>
+
+                <div className="relative flex items-center justify-center">
+                  <div className="border-t border-slate-200 w-full" />
+                  <span className="bg-white px-3 text-[11px] font-bold uppercase text-slate-400">
+                    or
+                  </span>
+                  <div className="border-t border-slate-200 w-full" />
+                </div>
+
                 <div>
                   <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1.5">
-                    Choose Sign-In Method (Pupils & Instructors)
+                    Sign-In Method (Pupils & Instructors)
                   </label>
-                  <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl text-xs font-bold">
+                  <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl text-xs font-bold">
                     <button
                       type="button"
                       onClick={() => setSignInMethod('password')}
@@ -1700,18 +1739,6 @@ export default function App() {
                     >
                       <Lock className="w-3.5 h-3.5" />
                       Password
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSignInMethod('pin')}
-                      className={`py-2 px-2 rounded-lg flex items-center justify-center gap-1.5 transition ${
-                        signInMethod === 'pin'
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <KeyRound className="w-3.5 h-3.5" />
-                      PIN
                     </button>
                     <button
                       type="button"
@@ -1755,19 +1782,18 @@ export default function App() {
                     </button>
                     <p className="text-[11px] text-slate-500 text-center">
                       First time using biometrics? Sign in with your Password or
-                      PIN once, then enable Biometrics in your settings.
+                      Google once, then enable Biometrics in your settings.
                     </p>
                   </div>
                 ) : (
                   <form onSubmit={handleUnifiedSignIn} className="space-y-4">
                     <div>
                       <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                        Email Address{' '}
-                        {signInMethod === 'pin' ? '(Optional if PIN is unique)' : '*'}
+                        Email Address *
                       </label>
                       <input
                         type="email"
-                        required={signInMethod === 'password'}
+                        required
                         value={signInEmail}
                         onChange={(e) => setSignInEmail(e.target.value)}
                         placeholder="you@example.com"
@@ -1775,68 +1801,43 @@ export default function App() {
                       />
                     </div>
 
-                    {signInMethod === 'password' ? (
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                          Password *
-                        </label>
-                        <div className="relative">
-                          <input
-                            type={showPassword ? 'text' : 'password'}
-                            required
-                            value={signInPassword}
-                            onChange={(e) => setSignInPassword(e.target.value)}
-                            placeholder="Enter your password"
-                            className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm focus:ring-2 focus:ring-blue-500 outline-none pr-10"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowPassword(!showPassword)}
-                            className="absolute right-3 top-3 text-slate-400 hover:text-slate-600"
-                          >
-                            {showPassword ? (
-                              <EyeOff className="w-5 h-5" />
-                            ) : (
-                              <Eye className="w-5 h-5" />
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                          4-Digit PIN *
-                        </label>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                        Password *
+                      </label>
+                      <div className="relative">
                         <input
-                          type="password"
-                          inputMode="numeric"
-                          maxLength={4}
+                          type={showPassword ? 'text' : 'password'}
                           required
-                          value={signInPin}
-                          onChange={(e) =>
-                            setSignInPin(
-                              e.target.value.replace(/\D/g, '').slice(0, 4)
-                            )
-                          }
-                          placeholder="••••"
-                          className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-center font-mono text-xl tracking-[0.5em]"
+                          value={signInPassword}
+                          onChange={(e) => setSignInPassword(e.target.value)}
+                          placeholder="Enter your password"
+                          className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm focus:ring-2 focus:ring-blue-500 outline-none pr-10"
                         />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword(!showPassword)}
+                          className="absolute right-3 top-3 text-slate-400 hover:text-slate-600"
+                        >
+                          {showPassword ? (
+                            <EyeOff className="w-5 h-5" />
+                          ) : (
+                            <Eye className="w-5 h-5" />
+                          )}
+                        </button>
                       </div>
-                    )}
+                    </div>
 
                     <button
                       type="submit"
                       className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition"
                     >
-                      {signInMethod === 'password'
-                        ? 'Sign In with Password'
-                        : 'Sign In with PIN'}
+                      Sign In with Password
                     </button>
                   </form>
                 )}
               </div>
             ) : (
-              /* SIGN UP TAB (Pupil or Instructor) */
               <div className="space-y-4">
                 <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl text-xs font-bold">
                   <button
@@ -1861,6 +1862,28 @@ export default function App() {
                   >
                     I&apos;m an Instructor
                   </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={googleAuthBusy}
+                  onClick={() => handleGoogleAuth(signUpRole)}
+                  className="w-full py-3 px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-bold text-sm shadow-sm transition flex items-center justify-center gap-2.5"
+                >
+                  <GoogleLogoIcon />
+                  {googleAuthBusy
+                    ? 'Connecting to Google...'
+                    : `Sign Up with Google (${
+                        signUpRole === 'instructor' ? 'Instructor' : 'Pupil'
+                      })`}
+                </button>
+
+                <div className="relative flex items-center justify-center">
+                  <div className="border-t border-slate-200 w-full" />
+                  <span className="bg-white px-3 text-[11px] font-bold uppercase text-slate-400">
+                    or register with email
+                  </span>
+                  <div className="border-t border-slate-200 w-full" />
                 </div>
 
                 {signUpRole === 'pupil' ? (
@@ -1936,7 +1959,7 @@ export default function App() {
                         </select>
                       </div>
                     </div>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
                           Gearbox
@@ -1960,25 +1983,7 @@ export default function App() {
                           value={regPassword}
                           onChange={(e) => setRegPassword(e.target.value)}
                           placeholder="Password"
-                          className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                          4-Digit PIN
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          maxLength={4}
-                          value={regPin}
-                          onChange={(e) =>
-                            setRegPin(
-                              e.target.value.replace(/\D/g, '').slice(0, 4)
-                            )
-                          }
-                          placeholder="e.g. 1234"
-                          className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
                         />
                       </div>
                     </div>
@@ -2031,38 +2036,18 @@ export default function App() {
                         />
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                          Create Password *
-                        </label>
-                        <input
-                          type="password"
-                          required
-                          value={instRegPassword}
-                          onChange={(e) => setInstRegPassword(e.target.value)}
-                          placeholder="Password"
-                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                          4-Digit PIN
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          maxLength={4}
-                          value={instRegPin}
-                          onChange={(e) =>
-                            setInstRegPin(
-                              e.target.value.replace(/\D/g, '').slice(0, 4)
-                            )
-                          }
-                          placeholder="e.g. 2026"
-                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-mono"
-                        />
-                      </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                        Create Password *
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        value={instRegPassword}
+                        onChange={(e) => setInstRegPassword(e.target.value)}
+                        placeholder="Password"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+                      />
                     </div>
                     <button
                       type="submit"
@@ -2080,7 +2065,7 @@ export default function App() {
     );
   }
 
-  // 3-STEP PUPIL ONBOARDING WIZARD (Runs on initial pupil sign up)
+  // 3-STEP PUPIL ONBOARDING WIZARD
   if (
     currentUser.role === 'pupil' &&
     (!currentUser.onboardingCompleted || !currentUser.termsAccepted)
@@ -2281,45 +2266,45 @@ export default function App() {
   // AUTHENTICATED PORTAL SHELL (INSTRUCTOR OR PUPIL)
   // ============================================================================
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-900 pb-20">
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {toast && <ToastBanner toast={toast} onClose={() => setToast(null)} />}
 
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
-        <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow">
-              <Car className="w-6 h-6" />
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm">
+              <Car className="w-5 h-5" />
             </div>
             <div>
-              <h1 className="font-extrabold text-base sm:text-lg text-slate-900 leading-tight">
+              <span className="font-extrabold text-sm sm:text-base tracking-tight text-slate-900 block leading-none">
                 Learn To Pass With Us
-              </h1>
-              <p className="text-xs text-slate-500">
+              </span>
+              <span className="text-[11px] font-semibold text-slate-500">
                 {currentUser.role === 'instructor'
                   ? `Instructor Portal • ${currentUser.name}`
                   : `Pupil Portal • ${currentUser.name}`}
-              </p>
+              </span>
             </div>
           </div>
 
           <button
             type="button"
             onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-100 text-xs font-bold text-slate-700"
           >
-            <LogOut className="w-4 h-4" />
+            <LogOut className="w-3.5 h-3.5" />
             Sign Out
           </button>
         </div>
 
-        <div className="max-w-6xl mx-auto px-4 flex gap-1 overflow-x-auto border-t border-slate-100 py-1.5">
+        <div className="max-w-6xl mx-auto px-4 pb-2.5 flex items-center gap-1.5 overflow-x-auto">
           {currentUser.role === 'instructor' ? (
             <>
               <NavTabButton
                 active={instructorTab === 'home'}
                 onClick={() => setInstructorTab('home')}
-                icon={<ShieldCheck className="w-4 h-4" />}
-                label="Home"
+                icon={<Calendar className="w-4 h-4" />}
+                label="Home & Today"
               />
               <NavTabButton
                 active={instructorTab === 'diary'}
@@ -2331,12 +2316,12 @@ export default function App() {
                 active={instructorTab === 'pupils'}
                 onClick={() => setInstructorTab('pupils')}
                 icon={<Users className="w-4 h-4" />}
-                label="Pupils"
+                label={`Pupils (${pupils.length})`}
               />
               <NavTabButton
                 active={instructorTab === 'messages'}
                 onClick={() => setInstructorTab('messages')}
-                icon={<ChevronRight className="w-4 h-4" />}
+                icon={<MessageSquare className="w-4 h-4" />}
                 label="Messages"
                 badge={unreadMessagesCount}
               />
@@ -2353,24 +2338,24 @@ export default function App() {
                 active={pupilTab === 'book'}
                 onClick={() => setPupilTab('book')}
                 icon={<Calendar className="w-4 h-4" />}
-                label="Lessons"
+                label="Book Lessons"
               />
               <NavTabButton
-                active={pupilTab === 'diary'}
-                onClick={() => setPupilTab('diary')}
+                active={pupilTab === 'lessons'}
+                onClick={() => setPupilTab('lessons')}
                 icon={<CalendarDays className="w-4 h-4" />}
-                label="Diary & Costs"
+                label="My Lessons"
               />
               <NavTabButton
-                active={pupilTab === 'syllabus'}
-                onClick={() => setPupilTab('syllabus')}
+                active={pupilTab === 'progress'}
+                onClick={() => setPupilTab('progress')}
                 icon={<BookOpen className="w-4 h-4" />}
                 label="Progress"
               />
               <NavTabButton
                 active={pupilTab === 'messages'}
                 onClick={() => setPupilTab('messages')}
-                icon={<ChevronRight className="w-4 h-4" />}
+                icon={<MessageSquare className="w-4 h-4" />}
                 label="Messages"
                 badge={unreadMessagesCount}
               />
@@ -2378,14 +2363,14 @@ export default function App() {
                 active={pupilTab === 'profile'}
                 onClick={() => setPupilTab('profile')}
                 icon={<User className="w-4 h-4" />}
-                label="My Details"
+                label="Licence & Profile"
               />
             </>
           )}
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 py-6">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 py-6">
         {currentUser.role === 'instructor' ? (
           <>
             {instructorTab === 'home' && (
@@ -2393,33 +2378,31 @@ export default function App() {
                 pupils={pupils}
                 lessons={lessons}
                 rotaEvents={rotaEvents}
-                unavailability={unavailability}
                 schoolSettings={schoolSettings}
-                showToast={showToast}
                 onCancelLesson={(l) => handleCancelLesson(l, 'instructor')}
+                showToast={showToast}
               />
             )}
             {instructorTab === 'diary' && (
               <GoogleStyleDiaryView
+                pupils={pupils}
                 lessons={lessons}
                 rotaEvents={rotaEvents}
                 unavailability={unavailability}
-                pupils={pupils}
                 schoolSettings={schoolSettings}
-                showToast={showToast}
                 onCancelLesson={(l) => handleCancelLesson(l, 'instructor')}
+                showToast={showToast}
               />
             )}
             {instructorTab === 'pupils' && (
               <InstructorPupilsDirectoryView
                 pupils={pupils}
-                lessons={lessons}
                 schoolSettings={schoolSettings}
                 showToast={showToast}
               />
             )}
             {instructorTab === 'messages' && (
-              <MessagingHubView
+              <MessagesView
                 currentUser={currentUser}
                 pupils={pupils}
                 messages={messages}
@@ -2431,7 +2414,6 @@ export default function App() {
                 currentUser={currentUser}
                 schoolSettings={schoolSettings}
                 rotaEvents={rotaEvents}
-                unavailability={unavailability}
                 syncRotaFromUrl={syncRotaFromUrl}
                 showToast={showToast}
               />
@@ -2448,23 +2430,24 @@ export default function App() {
                 schoolSettings={schoolSettings}
                 onBookLessons={handleBookLessons}
                 onGoToProfile={() => setPupilTab('profile')}
-                showToast={showToast}
               />
             )}
-            {pupilTab === 'diary' && (
+            {pupilTab === 'lessons' && (
               <PupilLessonDiaryAndCostsView
                 currentUser={currentUser}
                 lessons={lessons}
-                schoolSettings={schoolSettings}
                 onCancelLesson={(l) => handleCancelLesson(l, 'pupil')}
+              />
+            )}
+            {pupilTab === 'progress' && (
+              <SyllabusProgressView
+                pupil={currentUser}
+                editable={false}
                 showToast={showToast}
               />
             )}
-            {pupilTab === 'syllabus' && (
-              <SyllabusFlowchartView currentUser={currentUser} />
-            )}
             {pupilTab === 'messages' && (
-              <MessagingHubView
+              <MessagesView
                 currentUser={currentUser}
                 pupils={pupils}
                 messages={messages}
@@ -2486,280 +2469,873 @@ export default function App() {
 }
 
 // ============================================================================
-// SYLLABUS / PROGRESS TRACKER (Matches Screenshot Layout & Headings)
+// SYLLABUS / PROGRESS VIEW (Matches 5-Module & 5-Node Progress Bar Layout)
 // ============================================================================
-function SyllabusFlowchartView({
-  currentUser,
-  editable = false,
-  onUpdateProgress,
-}) {
-  const progress = currentUser?.syllabusProgress || {};
-  const levelLabels = [
-    'Not started',
-    'Introduced',
-    'Under Full Instruction',
-    'Prompted',
-    'Seldom Prompted',
-    'Independent',
-  ];
+function SyllabusProgressView({ pupil, editable = false, showToast }) {
+  const progressMap = pupil?.syllabusProgress || {};
 
-  const legacyKeyMap = {
-    move_off: ['moving_off'],
-    changing_gear: ['gears'],
-    turn_left: ['junctions_left'],
-    turn_right: ['junctions_right'],
-    pedestrian_crossings: ['pedestrians'],
-    sat_nav_drive: ['sat_nav'],
-    dual_carriageway: ['dual_carriageways'],
-  };
+  const handleSetTopicLevel = async (topicId, clickedLevel) => {
+    if (!editable || !pupil?.id) return;
+    const currentLevel = Number(progressMap[topicId] || 0);
+    const nextLevel = currentLevel === clickedLevel ? clickedLevel - 1 : clickedLevel;
+    const updatedProgress = {
+      ...progressMap,
+      [topicId]: Math.max(0, Math.min(5, nextLevel)),
+    };
 
-  const getTopicLevel = (itemId) => {
-    if (progress[itemId] !== undefined) return Number(progress[itemId] || 0);
-    const alts = legacyKeyMap[itemId] || [];
-    for (const alt of alts) {
-      if (progress[alt] !== undefined) return Number(progress[alt] || 0);
+    if (db) {
+      await updateDoc(doc(db, 'pupils', pupil.id), {
+        syllabusProgress: updatedProgress,
+      });
     }
-    return 0;
+    if (showToast) {
+      showToast(`Updated to: ${SYLLABUS_LEVEL_LABELS[updatedProgress[topicId]]}`);
+    }
   };
-
-  const handleSetLevel = (topicId, level) => {
-    if (!editable || !onUpdateProgress) return;
-    onUpdateProgress({
-      ...progress,
-      [topicId]: level,
-    });
-  };
-
-  const allItems = DVSA_SYLLABUS_TOPICS.flatMap((g) => g.items);
-  const totalPoints = allItems.reduce(
-    (sum, item) => sum + getTopicLevel(item.id),
-    0
-  );
-  const overallPct =
-    allItems.length > 0
-      ? Math.round((totalPoints / (allItems.length * 5)) * 100)
-      : 0;
 
   return (
-    <div className="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-extrabold text-slate-900">
-            {editable ? 'Syllabus Progress' : 'Progress'}
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            {editable
-              ? 'Tap any node along the 5-step bar to update pupil progress'
-              : 'Your DVSA driving syllabus progress across all 5 modules'}
+    <div className="space-y-6">
+      {DVSA_SYLLABUS_TOPICS.map((group) => {
+        const totalMax = group.items.length * 5;
+        const currentSum = group.items.reduce(
+          (sum, item) => sum + Number(progressMap[item.id] || 0),
+          0
+        );
+        const pct = totalMax > 0 ? Math.round((currentSum / totalMax) * 100) : 0;
+        const radius = 12;
+        const circumference = 2 * Math.PI * radius;
+        const strokeDashoffset = circumference - (pct / 100) * circumference;
+
+        return (
+          <div
+            key={group.category}
+            className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden"
+          >
+            <div className="bg-slate-100/90 px-5 py-3.5 flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-slate-900">
+                {group.category}
+              </h3>
+              <div className="flex items-center gap-2.5">
+                <span className="text-xs font-extrabold text-slate-800">
+                  {pct}%
+                </span>
+                <svg className="w-7 h-7 -rotate-90" viewBox="0 0 32 32">
+                  <circle
+                    cx="16"
+                    cy="16"
+                    r={radius}
+                    fill="none"
+                    stroke="#cbd5e1"
+                    strokeWidth="3.5"
+                  />
+                  {pct > 0 && (
+                    <circle
+                      cx="16"
+                      cy="16"
+                      r={radius}
+                      fill="none"
+                      stroke="#0f172a"
+                      strokeWidth="3.5"
+                      strokeDasharray={circumference}
+                      strokeDashoffset={strokeDashoffset}
+                      strokeLinecap="round"
+                    />
+                  )}
+                </svg>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-5 divide-y divide-slate-100">
+              {group.items.map((item, idx) => {
+                const level = Number(progressMap[item.id] || 0);
+                const isComplete = level === 5;
+                const fillColor = isComplete
+                  ? 'bg-emerald-500'
+                  : level > 0
+                  ? 'bg-amber-500'
+                  : 'bg-slate-200';
+                const fillWidthPct =
+                  level <= 1 ? 0 : ((level - 1) / 4) * 100;
+
+                return (
+                  <div
+                    key={item.id}
+                    className={idx === 0 ? '' : 'pt-4'}
+                  >
+                    <p className="text-sm font-bold text-slate-900">
+                      {item.title}
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5 mb-3">
+                      {SYLLABUS_LEVEL_LABELS[level] || 'Not started'}
+                    </p>
+
+                    <div className="relative flex items-center justify-between py-1">
+                      <div className="absolute left-2 right-2 h-1.5 bg-slate-200 rounded-full" />
+                      {level > 1 && (
+                        <div
+                          className={`absolute left-2 h-1.5 rounded-full transition-all ${fillColor}`}
+                          style={{ width: `calc(${fillWidthPct}% - 4px)` }}
+                        />
+                      )}
+
+                      {[1, 2, 3, 4, 5].map((nodeStep) => {
+                        const active = level >= nodeStep;
+                        const nodeColor = active
+                          ? isComplete
+                            ? 'bg-emerald-500 border-emerald-500'
+                            : 'bg-amber-500 border-amber-500'
+                          : 'bg-slate-200 border-slate-200';
+
+                        return (
+                          <button
+                            key={nodeStep}
+                            type="button"
+                            disabled={!editable}
+                            onClick={() => handleSetTopicLevel(item.id, nodeStep)}
+                            title={`${item.title}: ${SYLLABUS_LEVEL_LABELS[nodeStep]}`}
+                            className={`relative z-10 w-4 h-4 rounded-full border-2 transition ${nodeColor} ${
+                              editable
+                                ? 'cursor-pointer hover:scale-125'
+                                : 'cursor-default'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ============================================================================
+// INSTRUCTOR VIEW 1: HOME & TODAY'S SCHEDULE
+// ============================================================================
+function InstructorHomeView({
+  pupils,
+  lessons,
+  rotaEvents,
+  schoolSettings,
+  onCancelLesson,
+  showToast,
+}) {
+  const todayStr = toLocalDateStr(new Date());
+  const todaysLessons = useMemo(
+    () =>
+      lessons
+        .filter((l) => l.date === todayStr && l.status !== 'cancelled')
+        .sort((a, b) => timeToMinutes(a.startTime) - timeToMinutes(b.startTime)),
+    [lessons, todayStr]
+  );
+
+  const todaysShifts = useMemo(
+    () => rotaEvents.filter((r) => r.date === todayStr),
+    [rotaEvents, todayStr]
+  );
+
+  const upcomingLessons = useMemo(
+    () =>
+      lessons
+        .filter((l) => l.date > todayStr && l.status !== 'cancelled')
+        .sort((a, b) =>
+          `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`)
+        )
+        .slice(0, 8),
+    [lessons, todayStr]
+  );
+
+  const handleMarkPaidCash = async (lesson) => {
+    if (!db) return;
+    await updateDoc(doc(db, 'lessons', lesson.id), {
+      paid: true,
+      paymentStatus: 'Paid Cash on Lesson',
+    });
+    showToast(`Marked ${lesson.pupilName}'s lesson as Paid.`);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+          <p className="text-xs font-bold text-slate-500 uppercase">
+            Today&apos;s Lessons
+          </p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1">
+            {todaysLessons.length}
           </p>
         </div>
-        <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-slate-100 border border-slate-200">
-          <span className="text-xs font-bold text-slate-600">Overall</span>
-          <span className="text-xs font-extrabold text-slate-900">
-            {overallPct}%
-          </span>
-          <CategoryProgressRing percentage={overallPct} />
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+          <p className="text-xs font-bold text-slate-500 uppercase">
+            Active Pupils
+          </p>
+          <p className="text-2xl font-extrabold text-blue-600 mt-1">
+            {pupils.length}
+          </p>
+        </div>
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+          <p className="text-xs font-bold text-slate-500 uppercase">
+            Today&apos;s Work Shifts
+          </p>
+          <p className="text-2xl font-extrabold text-indigo-600 mt-1">
+            {todaysShifts.length}
+          </p>
+        </div>
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+          <p className="text-xs font-bold text-slate-500 uppercase">
+            1-Hr / 10-Block Rate
+          </p>
+          <p className="text-lg font-extrabold text-emerald-600 mt-1">
+            £{schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38} / £
+            {schoolSettings.block10Rate ?? 360}
+          </p>
         </div>
       </div>
 
-      <div className="space-y-7">
-        {DVSA_SYLLABUS_TOPICS.map((group) => {
-          const groupPoints = group.items.reduce(
-            (sum, item) => sum + getTopicLevel(item.id),
-            0
-          );
-          const groupPct =
-            group.items.length > 0
-              ? Math.round((groupPoints / (group.items.length * 5)) * 100)
-              : 0;
+      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <h2 className="text-lg font-extrabold text-slate-900">
+          Today ({formatReadableDate(todayStr)})
+        </h2>
 
-          return (
-            <div key={group.category} className="space-y-4">
-              <div className="flex items-center justify-between px-4 py-2.5 rounded-full bg-slate-100 border border-slate-200/80">
-                <h3 className="font-extrabold text-sm sm:text-base text-slate-900 pl-1">
-                  {group.category}
-                </h3>
-                <div className="flex items-center gap-2.5">
-                  <span className="text-xs sm:text-sm font-bold text-slate-800">
-                    {groupPct}%
-                  </span>
-                  <CategoryProgressRing percentage={groupPct} />
+        {todaysShifts.map((s) => (
+          <div
+            key={s.id}
+            className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-bold text-indigo-900"
+          >
+            Work Shift: {s.title} (
+            {s.allDay
+              ? 'All Day'
+              : `${minutesToTime(s.startMinutes)} – ${minutesToTime(s.endMinutes)}`}
+            )
+          </div>
+        ))}
+
+        {todaysLessons.length === 0 ? (
+          <p className="text-sm text-slate-500 py-4">
+            No driving lessons scheduled for today.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {todaysLessons.map((l) => (
+              <div
+                key={l.id}
+                className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div>
+                  <p className="font-extrabold text-sm text-slate-900">
+                    {l.startTime}–{l.endTime} • {l.pupilName} (
+                    {formatDurationLabel(Number(l.durationMinutes || 60))})
+                  </p>
+                  {l.pickupAddress && (
+                    <p className="text-xs text-slate-500">
+                      Pick-up: {l.pickupAddress}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {!l.paid ? (
+                    <button
+                      type="button"
+                      onClick={() => handleMarkPaidCash(l)}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold"
+                    >
+                      Mark £{l.price} Paid
+                    </button>
+                  ) : (
+                    <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
+                      ✓ Paid
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onCancelLesson(l)}
+                    className="px-3 py-1.5 rounded-xl border border-red-200 text-red-600 text-xs font-bold"
+                  >
+                    Cancel
+                  </button>
                 </div>
               </div>
+            ))}
+          </div>
+        )}
+      </div>
 
-              <div className="space-y-4 px-1 sm:px-2">
-                {group.items.map((item) => {
-                  const lvl = getTopicLevel(item.id);
-                  const isComplete = lvl === 5;
-                  const fillPercent = lvl <= 1 ? 0 : ((lvl - 1) / 4) * 100;
-
-                  const trackFillClass = isComplete
-                    ? 'bg-emerald-500'
-                    : 'bg-gradient-to-r from-orange-500 to-amber-400';
-
-                  return (
-                    <div key={item.id} className="space-y-1.5">
-                      <div>
-                        <p className="text-sm sm:text-[15px] font-semibold text-slate-900 leading-snug">
-                          {item.title}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          {levelLabels[lvl]}
-                        </p>
-                      </div>
-
-                      <div className="relative flex items-center justify-between py-1.5 select-none">
-                        <div className="absolute left-2 right-2 h-1.5 bg-slate-200 rounded-full" />
-
-                        {lvl >= 1 && (
-                          <div
-                            className={`absolute left-2 h-1.5 rounded-full transition-all duration-200 ${trackFillClass}`}
-                            style={{
-                              width: `calc((100% - 16px) * ${fillPercent / 100})`,
-                            }}
-                          />
-                        )}
-
-                        {[1, 2, 3, 4, 5].map((dot) => {
-                          const isActive = lvl >= dot;
-                          const isCurrentTip = lvl === dot && !isComplete;
-                          const dotColorClass = !isActive
-                            ? 'bg-slate-300'
-                            : isComplete
-                            ? 'bg-emerald-500'
-                            : isCurrentTip
-                            ? 'bg-amber-400'
-                            : 'bg-orange-500';
-
-                          return (
-                            <button
-                              key={dot}
-                              type="button"
-                              disabled={!editable}
-                              onClick={() =>
-                                handleSetLevel(
-                                  item.id,
-                                  lvl === dot ? dot - 1 : dot
-                                )
-                              }
-                              title={`${item.title}: ${levelLabels[dot]}`}
-                              aria-label={`${item.title} — ${levelLabels[dot]}`}
-                              className={`relative z-10 w-4 h-4 rounded-full transition-transform ${dotColorClass} ${
-                                editable
-                                  ? 'hover:scale-125 cursor-pointer focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-blue-500'
-                                  : 'cursor-default'
-                              }`}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
+      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <h2 className="text-lg font-extrabold text-slate-900">
+          Upcoming Lessons
+        </h2>
+        {upcomingLessons.length === 0 ? (
+          <p className="text-sm text-slate-500">No upcoming lessons booked.</p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {upcomingLessons.map((l) => (
+              <div
+                key={l.id}
+                className="py-3 flex flex-wrap items-center justify-between gap-2 text-sm"
+              >
+                <div>
+                  <span className="font-bold text-slate-900">
+                    {formatReadableDate(l.date)} • {l.startTime}–{l.endTime}
+                  </span>{' '}
+                  — <span className="font-semibold text-blue-700">{l.pupilName}</span>
+                </div>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                    l.paid
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {l.paid ? 'Paid' : `£${l.price} Cash Due`}
+                </span>
               </div>
-            </div>
-          );
-        })}
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-function CategoryProgressRing({ percentage = 0 }) {
-  const clamped = Math.max(0, Math.min(100, Number(percentage) || 0));
-  const size = 26;
-  const strokeWidth = 3.5;
-  const radius = (size - strokeWidth) / 2;
-  const circumference = 2 * Math.PI * radius;
-  const offset = circumference - (clamped / 100) * circumference;
+// ============================================================================
+// INSTRUCTOR VIEW 2: DIARY & MANUAL BOOKING / TIME BLOCKS
+// ============================================================================
+function GoogleStyleDiaryView({
+  pupils,
+  lessons,
+  rotaEvents,
+  unavailability,
+  schoolSettings,
+  onCancelLesson,
+  showToast,
+}) {
+  const [selectedDate, setSelectedDate] = useState(toLocalDateStr(new Date()));
+  const [pupilId, setPupilId] = useState('');
+  const [startTime, setStartTime] = useState('09:00');
+  const [durationMinutes, setDurationMinutes] = useState(60);
+  const [blockReason, setBlockReason] = useState('');
+
+  const dayLessons = lessons
+    .filter((l) => l.date === selectedDate && l.status !== 'cancelled')
+    .sort((a, b) => timeToMinutes(a.startTime) - timeToMinutes(b.startTime));
+
+  const dayShifts = rotaEvents.filter((r) => r.date === selectedDate);
+  const dayBlocks = unavailability.filter((u) => u.date === selectedDate);
+
+  const handleAddManualLesson = async (e) => {
+    e.preventDefault();
+    const pupil = pupils.find((p) => p.id === pupilId);
+    if (!pupil || !db) {
+      showToast('Please select a pupil first.', 'error');
+      return;
+    }
+    const price = getLessonPriceForDuration({
+      durationMinutes,
+      pupil,
+      schoolSettings,
+    });
+    await addDoc(collection(db, 'lessons'), {
+      pupilId: pupil.id,
+      pupilName: pupil.name,
+      pupilEmail: pupil.email || '',
+      date: selectedDate,
+      startTime,
+      endTime: minutesToTime(timeToMinutes(startTime) + durationMinutes),
+      durationMinutes,
+      pickupAddress: pupil.pickupAddress || '',
+      status: 'confirmed',
+      price,
+      paid: false,
+      paymentMethod: 'cash',
+      paymentStatus: 'Cash Due on Lesson',
+      createdAt: new Date().toISOString(),
+    });
+    showToast(`Added lesson for ${pupil.name} on ${formatReadableDate(selectedDate)}.`);
+  };
+
+  const handleAddUnavailability = async (e) => {
+    e.preventDefault();
+    if (!db) return;
+    await addDoc(collection(db, 'unavailability'), {
+      date: selectedDate,
+      allDay: true,
+      reason: blockReason.trim() || 'Blocked Off',
+      createdAt: new Date().toISOString(),
+    });
+    setBlockReason('');
+    showToast(`Blocked off ${formatReadableDate(selectedDate)}.`);
+  };
 
   return (
-    <svg width={size} height={size} className="-rotate-90 shrink-0">
-      <circle
-        cx={size / 2}
-        cy={size / 2}
-        r={radius}
-        fill="transparent"
-        stroke="#cbd5e1"
-        strokeWidth={strokeWidth}
-      />
-      {clamped > 0 && (
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="transparent"
-          stroke="#0f172a"
-          strokeWidth={strokeWidth}
-          strokeDasharray={circumference}
-          strokeDashoffset={offset}
-          strokeLinecap="round"
-        />
-      )}
-    </svg>
+    <div className="space-y-6">
+      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, -1))}
+            className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <input
+            type="date"
+            value={selectedDate}
+            onChange={(e) => setSelectedDate(e.target.value)}
+            className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+          />
+          <button
+            type="button"
+            onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, 1))}
+            className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+        <span className="text-sm font-extrabold text-slate-800">
+          {formatReadableDate(selectedDate)}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+          <h2 className="text-base font-extrabold text-slate-900">
+            Schedule & Shifts on {formatReadableDate(selectedDate)}
+          </h2>
+
+          {dayShifts.map((s) => (
+            <div
+              key={s.id}
+              className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-bold text-indigo-900"
+            >
+              Connecteam Shift: {s.title} (
+              {s.allDay
+                ? 'All Day'
+                : `${minutesToTime(s.startMinutes)} – ${minutesToTime(s.endMinutes)}`}
+              )
+            </div>
+          ))}
+
+          {dayBlocks.map((b) => (
+            <div
+              key={b.id}
+              className="p-3 rounded-xl bg-slate-100 border border-slate-300 flex items-center justify-between text-xs font-bold text-slate-800"
+            >
+              <span>Unavailable: {b.reason}</span>
+              {db && (
+                <button
+                  type="button"
+                  onClick={() => deleteDoc(doc(db, 'unavailability', b.id))}
+                  className="text-red-600 hover:underline"
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+          ))}
+
+          {dayLessons.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              No lessons booked on this date.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {dayLessons.map((l) => (
+                <div
+                  key={l.id}
+                  className="py-3 flex items-center justify-between gap-2"
+                >
+                  <div>
+                    <p className="text-sm font-extrabold text-slate-900">
+                      {l.startTime}–{l.endTime} • {l.pupilName}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {l.pickupAddress || 'No pick-up set'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onCancelLesson(l)}
+                    className="px-3 py-1.5 rounded-xl border border-red-200 text-red-600 text-xs font-bold"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-6">
+          <form
+            onSubmit={handleAddManualLesson}
+            className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-3.5"
+          >
+            <h3 className="text-base font-extrabold text-slate-900">
+              Add Lesson Manually
+            </h3>
+            <select
+              value={pupilId}
+              onChange={(e) => setPupilId(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+            >
+              <option value="">Select pupil...</option>
+              {pupils.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="time"
+                value={startTime}
+                onChange={(e) => setStartTime(e.target.value)}
+                className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+              />
+              <select
+                value={durationMinutes}
+                onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+              >
+                <option value={60}>1 Hour</option>
+                <option value={90}>1.5 Hours</option>
+                <option value={120}>2 Hours</option>
+              </select>
+            </div>
+            <button
+              type="submit"
+              className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs"
+            >
+              Save Lesson to Diary
+            </button>
+          </form>
+
+          <form
+            onSubmit={handleAddUnavailability}
+            className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-3"
+          >
+            <h3 className="text-base font-extrabold text-slate-900">
+              Block Off Day
+            </h3>
+            <input
+              type="text"
+              value={blockReason}
+              onChange={(e) => setBlockReason(e.target.value)}
+              placeholder="Reason (e.g. Holiday / Car Service)"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+            />
+            <button
+              type="submit"
+              className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs"
+            >
+              Block Entire Day
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
   );
 }
 
 // ============================================================================
-// MESSAGING HUB VIEW (Instructor <-> Pupil Two-Way Chat)
+// INSTRUCTOR VIEW 3: PUPILS DIRECTORY, LICENCE VERIFICATION & SYLLABUS
 // ============================================================================
-function MessagingHubView({ currentUser, pupils, messages, showToast }) {
+function InstructorPupilsDirectoryView({
+  pupils,
+  schoolSettings,
+  showToast,
+}) {
+  const [selectedPupilId, setSelectedPupilId] = useState(pupils[0]?.id || '');
+  const selectedPupil =
+    pupils.find((p) => p.id === selectedPupilId) || pupils[0] || null;
+
+  const [custom1h, setCustom1h] = useState('');
+  const [custom15h, setCustom15h] = useState('');
+  const [custom2h, setCustom2h] = useState('');
+  const [blockHoursAdd, setBlockHoursAdd] = useState('10');
+
+  useEffect(() => {
+    if (selectedPupil) {
+      setCustom1h(
+        selectedPupil.customRate1h !== undefined
+          ? String(selectedPupil.customRate1h)
+          : ''
+      );
+      setCustom15h(
+        selectedPupil.customRate15h !== undefined
+          ? String(selectedPupil.customRate15h)
+          : ''
+      );
+      setCustom2h(
+        selectedPupil.customRate2h !== undefined
+          ? String(selectedPupil.customRate2h)
+          : ''
+      );
+    }
+  }, [selectedPupil?.id]);
+
+  const handleVerifyLicence = async () => {
+    if (!selectedPupil || !db) return;
+    await updateDoc(doc(db, 'pupils', selectedPupil.id), {
+      licenceVerified: !selectedPupil.licenceVerified,
+    });
+    showToast(
+      !selectedPupil.licenceVerified
+        ? `Verified ${selectedPupil.name}'s driving licence.`
+        : 'Marked licence as unverified.'
+    );
+  };
+
+  const handleSavePupilRates = async () => {
+    if (!selectedPupil || !db) return;
+    await updateDoc(doc(db, 'pupils', selectedPupil.id), {
+      customRate1h: custom1h.trim() === '' ? '' : Number(custom1h),
+      customRate15h: custom15h.trim() === '' ? '' : Number(custom15h),
+      customRate2h: custom2h.trim() === '' ? '' : Number(custom2h),
+    });
+    showToast(`Saved custom rates for ${selectedPupil.name}.`);
+  };
+
+  const handleAddBlockHours = async () => {
+    if (!selectedPupil || !db) return;
+    const addVal = Number(blockHoursAdd) || 0;
+    const nextTotal = Number(selectedPupil.blockHoursRemaining || 0) + addVal;
+    await updateDoc(doc(db, 'pupils', selectedPupil.id), {
+      blockHoursRemaining: nextTotal,
+    });
+    showToast(
+      `Added ${addVal} block hours to ${selectedPupil.name} (Total: ${nextTotal} hrs).`
+    );
+  };
+
+  if (pupils.length === 0) {
+    return (
+      <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center text-sm text-slate-500">
+        No pupils registered yet. Once pupils sign up, they will appear here.
+      </div>
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="lg:col-span-4 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2 h-fit">
+        <h2 className="text-sm font-extrabold text-slate-900 px-2 py-1">
+          Registered Pupils ({pupils.length})
+        </h2>
+        {pupils.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => setSelectedPupilId(p.id)}
+            className={`w-full text-left px-3.5 py-3 rounded-xl transition ${
+              selectedPupil?.id === p.id
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'hover:bg-slate-100 text-slate-800'
+            }`}
+          >
+            <p className="font-extrabold text-sm">{p.name}</p>
+            <p
+              className={`text-xs ${
+                selectedPupil?.id === p.id ? 'text-blue-100' : 'text-slate-500'
+              }`}
+            >
+              {p.transmission || 'Manual'} • {p.postcode || 'PO19'}
+            </p>
+          </button>
+        ))}
+      </div>
+
+      {selectedPupil && (
+        <div className="lg:col-span-8 space-y-6">
+          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-extrabold text-slate-900">
+                  {selectedPupil.name}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {selectedPupil.email} • {selectedPupil.phone || 'No phone'} •{' '}
+                  {selectedPupil.pickupAddress || 'No address'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleVerifyLicence}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold ${
+                  selectedPupil.licenceVerified
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {selectedPupil.licenceVerified
+                  ? '✓ Licence Verified'
+                  : 'Verify Physical Licence'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+              <div>
+                <span className="text-slate-500 block">Driver Number</span>
+                <strong className="font-mono text-slate-900">
+                  {selectedPupil.licenceNumber || 'Not entered'}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">DVSA Check Code</span>
+                <strong className="font-mono text-slate-900">
+                  {selectedPupil.dvlaCheckCode || 'Not entered'}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Glasses / Expiry</span>
+                <strong className="text-slate-900">
+                  {selectedPupil.wearsGlasses ? 'Wears Glasses' : 'No Glasses'} •{' '}
+                  {selectedPupil.licenceExpiry || 'N/A'}
+                </strong>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end pt-2">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
+                  Custom 1h (£)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  value={custom1h}
+                  onChange={(e) => setCustom1h(e.target.value)}
+                  placeholder={`Default £${schoolSettings.rate1h ?? 38}`}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
+                  Custom 1.5h (£)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  value={custom15h}
+                  onChange={(e) => setCustom15h(e.target.value)}
+                  placeholder={`Default £${schoolSettings.rate15h ?? 57}`}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
+                  Custom 2h (£)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  value={custom2h}
+                  onChange={(e) => setCustom2h(e.target.value)}
+                  placeholder={`Default £${schoolSettings.rate2h ?? 76}`}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleSavePupilRates}
+                className="py-2 px-4 rounded-xl bg-blue-600 text-white font-bold text-xs"
+              >
+                Save Rates
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100">
+              <span className="text-xs font-bold text-slate-700">
+                10-Hour Block Balance:{' '}
+                <strong>{Number(selectedPupil.blockHoursRemaining || 0)} hrs</strong>
+              </span>
+              <input
+                type="number"
+                step="1"
+                value={blockHoursAdd}
+                onChange={(e) => setBlockHoursAdd(e.target.value)}
+                className="w-20 px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold"
+              />
+              <button
+                type="button"
+                onClick={handleAddBlockHours}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold"
+              >
+                + Credit Block Hours
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <h3 className="text-base font-extrabold text-slate-900 mb-3">
+              Syllabus Progress (Tap dots 1–5 to update)
+            </h3>
+            <SyllabusProgressView
+              pupil={selectedPupil}
+              editable={true}
+              showToast={showToast}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// INSTRUCTOR & PUPIL MESSAGING VIEW
+// ============================================================================
+function MessagesView({ currentUser, pupils, messages, showToast }) {
   const [selectedPupilId, setSelectedPupilId] = useState(
     currentUser.role === 'pupil' ? currentUser.id : pupils[0]?.id || ''
   );
   const [draft, setDraft] = useState('');
 
-  useEffect(() => {
-    if (
-      currentUser.role === 'instructor' &&
-      !selectedPupilId &&
-      pupils.length > 0
-    ) {
-      setSelectedPupilId(pupils[0].id);
-    }
-  }, [currentUser.role, pupils, selectedPupilId]);
-
   const activePupilId =
-    currentUser.role === 'pupil' ? currentUser.id : selectedPupilId;
+    currentUser.role === 'pupil'
+      ? currentUser.id
+      : selectedPupilId || pupils[0]?.id || '';
 
   const threadMessages = useMemo(
     () =>
       messages
         .filter((m) => m.pupilId === activePupilId)
-        .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '')),
+        .sort((a, b) =>
+          String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+        ),
     [messages, activePupilId]
   );
 
   useEffect(() => {
-    if (!db) return;
+    if (!db || !activePupilId) return;
     threadMessages.forEach((m) => {
       if (
         currentUser.role === 'instructor' &&
         m.senderRole === 'pupil' &&
         !m.readByInstructor
       ) {
-        updateDoc(doc(db, 'messages', m.id), { readByInstructor: true }).catch(
-          () => {}
-        );
+        updateDoc(doc(db, 'messages', m.id), { readByInstructor: true });
       } else if (
         currentUser.role === 'pupil' &&
         m.senderRole === 'instructor' &&
         !m.readByPupil
       ) {
-        updateDoc(doc(db, 'messages', m.id), { readByPupil: true }).catch(
-          () => {}
-        );
+        updateDoc(doc(db, 'messages', m.id), { readByPupil: true });
       }
     });
-  }, [threadMessages, currentUser.role]);
+  }, [threadMessages, currentUser.role, activePupilId]);
 
   const handleSend = async (e) => {
     e.preventDefault();
     if (!draft.trim() || !activePupilId || !db) return;
-    const targetPupil = pupils.find((p) => p.id === activePupilId);
+    const pupilObj = pupils.find((p) => p.id === activePupilId);
     await addDoc(collection(db, 'messages'), {
       pupilId: activePupilId,
-      pupilName: targetPupil?.name || currentUser.name,
+      pupilName: pupilObj?.name || currentUser.name,
       senderRole: currentUser.role,
       text: draft.trim(),
       createdAt: new Date().toISOString(),
@@ -2767,20 +3343,20 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
       readByPupil: currentUser.role === 'pupil',
     });
     setDraft('');
-    showToast('Message sent.');
+    if (showToast) showToast('Message sent.');
   };
 
   return (
     <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-      {currentUser.role === 'instructor' && (
-        <div className="p-4 bg-slate-50 border-b border-slate-200 flex items-center gap-3">
-          <label className="text-xs font-bold uppercase text-slate-600">
+      {currentUser.role === 'instructor' && pupils.length > 0 && (
+        <div className="p-4 border-b border-slate-200 flex items-center gap-3">
+          <span className="text-xs font-bold text-slate-600 uppercase">
             Conversation with:
-          </label>
+          </span>
           <select
-            value={selectedPupilId}
+            value={activePupilId}
             onChange={(e) => setSelectedPupilId(e.target.value)}
-            className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+            className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
           >
             {pupils.map((p) => (
               <option key={p.id} value={p.id}>
@@ -2791,10 +3367,10 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
         </div>
       )}
 
-      <div className="p-5 h-80 overflow-y-auto space-y-3 bg-slate-50/50">
+      <div className="p-5 space-y-3 max-h-96 overflow-y-auto bg-slate-50">
         {threadMessages.length === 0 ? (
-          <p className="text-center text-sm text-slate-400 mt-20">
-            No messages yet. Start the conversation below!
+          <p className="text-xs text-slate-500 text-center py-8">
+            No messages yet. Send a message below.
           </p>
         ) : (
           threadMessages.map((m) => {
@@ -2802,31 +3378,13 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
             return (
               <div
                 key={m.id}
-                className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                className={`flex flex-col max-w-md rounded-2xl px-4 py-2.5 text-xs sm:text-sm ${
+                  isMine
+                    ? 'ml-auto bg-blue-600 text-white'
+                    : 'bg-white border border-slate-200 text-slate-900'
+                }`}
               >
-                <div
-                  className={`max-w-md px-4 py-2.5 rounded-2xl text-sm ${
-                    isMine
-                      ? 'bg-blue-600 text-white'
-                      : 'bg-white border border-slate-200 text-slate-900'
-                  }`}
-                >
-                  <p>{m.text}</p>
-                  <p
-                    className={`text-[10px] mt-1 ${
-                      isMine ? 'text-blue-200' : 'text-slate-400'
-                    }`}
-                  >
-                    {m.createdAt
-                      ? new Date(m.createdAt).toLocaleString('en-GB', {
-                          day: '2-digit',
-                          month: 'short',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })
-                      : ''}
-                  </p>
-                </div>
+                <span>{m.text}</span>
               </div>
             );
           })
@@ -2835,7 +3393,7 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
 
       <form
         onSubmit={handleSend}
-        className="p-4 bg-white border-t border-slate-200 flex gap-2"
+        className="p-4 border-t border-slate-200 flex items-center gap-2"
       >
         <input
           type="text"
@@ -2846,7 +3404,7 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
         />
         <button
           type="submit"
-          className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm inline-flex items-center gap-1.5"
+          className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs inline-flex items-center gap-1.5"
         >
           <Send className="w-4 h-4" />
           Send
@@ -2857,7 +3415,7 @@ function MessagingHubView({ currentUser, pupils, messages, showToast }) {
 }
 
 // ============================================================================
-// PUPIL VIEW 4: MY UK DRIVING LICENCE, QUICK LOGIN (PIN/BIOMETRICS), LOCATIONS
+// PUPIL VIEW 4: MY UK DRIVING LICENCE, BIOMETRICS, LOCATIONS
 // ============================================================================
 function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) {
   const [licenceNumber, setLicenceNumber] = useState(
@@ -2872,7 +3430,6 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
   const [wearsGlasses, setWearsGlasses] = useState(
     Boolean(currentUser.wearsGlasses)
   );
-  const [quickPin, setQuickPin] = useState(currentUser.pin || '');
 
   const [locLabel, setLocLabel] = useState('');
   const [locAddress, setLocAddress] = useState('');
@@ -2906,19 +3463,6 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
     } else {
       showToast('Driving licence details saved.');
     }
-  };
-
-  const handleSaveSecurity = async () => {
-    if (quickPin && !/^\d{4}$/.test(quickPin.trim())) {
-      showToast('PIN must be 4 digits.', 'error');
-      return;
-    }
-    if (db) {
-      await updateDoc(doc(db, 'pupils', currentUser.id), {
-        pin: quickPin.trim(),
-      });
-    }
-    showToast('4-digit quick-login PIN updated.');
   };
 
   const handleEnableBiometrics = async () => {
@@ -2967,41 +3511,17 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
 
   return (
     <div className="space-y-6">
-      {/* Quick Sign-In Security (PIN & Biometrics) */}
       <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
         <div>
           <h2 className="text-lg font-extrabold text-slate-900">
-            Quick Sign-In Security (4-Digit PIN & Biometrics)
+            Quick Sign-In Security (Biometrics)
           </h2>
           <p className="text-xs text-slate-500">
-            Set a 4-digit PIN or register Face ID / Touch ID on this device for one-tap sign-in.
+            Register Face ID / Touch ID on this device for one-tap sign-in.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-end gap-3">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              4-Digit Quick PIN
-            </label>
-            <input
-              type="text"
-              inputMode="numeric"
-              maxLength={4}
-              value={quickPin}
-              onChange={(e) =>
-                setQuickPin(e.target.value.replace(/\D/g, '').slice(0, 4))
-              }
-              placeholder="e.g. 1234"
-              className="w-32 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm"
-            />
-          </div>
-          <button
-            type="button"
-            onClick={handleSaveSecurity}
-            className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs"
-          >
-            Save PIN
-          </button>
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={handleEnableBiometrics}
@@ -3015,7 +3535,6 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
         </div>
       </div>
 
-      {/* UK Driving Licence & DVLA Check Code Card */}
       <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -3122,7 +3641,6 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
         </div>
       </div>
 
-      {/* Saved Alternative Pick-Up & Drop-Off Locations */}
       <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
         <div>
           <h2 className="text-lg font-extrabold text-slate-900">
@@ -3196,7 +3714,6 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
         )}
       </div>
 
-      {/* Terms & Conditions Reference */}
       <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-2">
         <h3 className="text-base font-extrabold text-slate-900">
           Agreed Terms & Conditions
@@ -3210,8 +3727,31 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
 }
 
 // ============================================================================
-// SHARED UI HELPERS (NAV TAB & TOAST BANNER)
+// SHARED UI HELPERS (GOOGLE LOGO, NAV TAB & TOAST BANNER)
 // ============================================================================
+function GoogleLogoIcon() {
+  return (
+    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M23.49 12.275c0-.85-.075-1.675-.215-2.475H12v4.685h6.445c-.28 1.495-1.125 2.765-2.395 3.615v3.005h3.875c2.265-2.085 3.565-5.16 3.565-8.83z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.955-1.075 7.94-2.91l-3.875-3.005c-1.075.72-2.45 1.15-4.065 1.15-3.125 0-5.77-2.11-6.715-4.945H1.28v3.1C3.255 21.31 7.31 24 12 24z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.285 14.29c-.24-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29v-3.1H1.28C.465 8.235 0 10.065 0 12s.465 3.765 1.28 5.39l4.005-3.1z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.75c1.76 0 3.34.605 4.585 1.795l3.435-3.435C17.95 1.19 15.235 0 12 0 7.31 0 3.255 2.69 1.28 6.61l4.005 3.1c.945-2.835 3.59-4.96 6.715-4.96z"
+      />
+    </svg>
+  );
+}
+
 function NavTabButton({ active, onClick, icon, label, badge = 0 }) {
   return (
     <button
@@ -3275,916 +3815,7 @@ function ToastBanner({ toast, onClose }) {
 }
 
 // ============================================================================
-// INSTRUCTOR VIEW 1: HOME DASHBOARD
-// ============================================================================
-function InstructorHomeView({
-  pupils,
-  lessons,
-  rotaEvents,
-  schoolSettings,
-  showToast,
-  onCancelLesson,
-}) {
-  const todayStr = toLocalDateStr(new Date());
-
-  const upcomingLessons = useMemo(
-    () =>
-      lessons
-        .filter((l) => l.status !== 'cancelled' && l.date >= todayStr)
-        .sort((a, b) =>
-          `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`)
-        ),
-    [lessons, todayStr]
-  );
-
-  const unpaidLessons = useMemo(
-    () =>
-      lessons.filter(
-        (l) =>
-          !l.paid &&
-          (l.status !== 'cancelled' || l.lateCancellationFeeOwed) &&
-          Number(l.price || 0) > 0
-      ),
-    [lessons]
-  );
-
-  const handleMarkLessonPaid = async (lesson) => {
-    if (!db) return;
-    await updateDoc(doc(db, 'lessons', lesson.id), {
-      paid: true,
-      lateCancellationFeeOwed: false,
-      paymentMethod: lesson.paymentMethod || 'cash',
-      paymentStatus: lesson.lateCancellation
-        ? 'Paid (Late Cancellation Settled)'
-        : 'Paid (Cash)',
-    });
-    showToast(`Marked ${lesson.pupilName}'s lesson as Paid.`);
-  };
-
-  const handleWaiveLateFee = async (lesson) => {
-    if (!db) return;
-    await updateDoc(doc(db, 'lessons', lesson.id), {
-      paid: true,
-      lateCancellationFeeOwed: false,
-      price: 0,
-      paymentStatus: 'Late Cancellation Fee Waived',
-    });
-    showToast(`Waived late cancellation fee for ${lesson.pupilName}.`);
-  };
-
-  return (
-    <div className="space-y-6">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-          <p className="text-xs font-bold uppercase text-slate-500">
-            Active Pupils
-          </p>
-          <p className="text-2xl font-extrabold text-slate-900 mt-1">
-            {pupils.length}
-          </p>
-        </div>
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-          <p className="text-xs font-bold uppercase text-slate-500">
-            Upcoming Lessons
-          </p>
-          <p className="text-2xl font-extrabold text-blue-600 mt-1">
-            {upcomingLessons.length}
-          </p>
-        </div>
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-          <p className="text-xs font-bold uppercase text-slate-500">
-            Synced Rota Shifts
-          </p>
-          <p className="text-2xl font-extrabold text-indigo-600 mt-1">
-            {rotaEvents.length}
-          </p>
-        </div>
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-          <p className="text-xs font-bold uppercase text-slate-500">
-            Unpaid / Late Fees
-          </p>
-          <p className="text-2xl font-extrabold text-amber-600 mt-1">
-            £
-            {unpaidLessons
-              .reduce((sum, l) => sum + Number(l.price || 0), 0)
-              .toFixed(2)}
-          </p>
-        </div>
-      </div>
-
-      <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-lg font-extrabold text-slate-900">
-            Upcoming Driving Lessons
-          </h2>
-          <span className="text-xs font-semibold text-slate-500">
-            1h: £{Number(schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38)} •
-            1.5h: £
-            {Number(
-              schoolSettings.rate15h ??
-                (schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38) * 1.5
-            )}{' '}
-            • 2h: £
-            {Number(
-              schoolSettings.rate2h ??
-                (schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38) * 2
-            )}
-          </span>
-        </div>
-
-        {upcomingLessons.length === 0 ? (
-          <p className="text-sm text-slate-500 py-6 text-center">
-            No upcoming lessons booked yet.
-          </p>
-        ) : (
-          <div className="divide-y divide-slate-100">
-            {upcomingLessons.slice(0, 12).map((l) => (
-              <div
-                key={l.id}
-                className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div className="space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-extrabold text-sm text-slate-900">
-                      {l.pupilName}
-                    </span>
-                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700">
-                      {formatReadableDate(l.date)} • {l.startTime}–{l.endTime}
-                    </span>
-                    <span
-                      className={`text-xs font-bold px-2.5 py-0.5 rounded-full ${
-                        l.paid
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-amber-100 text-amber-800'
-                      }`}
-                    >
-                      {l.paid
-                        ? l.paymentStatus || 'Paid'
-                        : `Cash Due: £${Number(l.price || 0).toFixed(2)}`}
-                    </span>
-                  </div>
-                  {l.pickupAddress && (
-                    <p className="text-xs text-slate-500 flex items-center gap-1">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                      {l.pickupAddress}
-                    </p>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {!l.paid && (
-                    <button
-                      type="button"
-                      onClick={() => handleMarkLessonPaid(l)}
-                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
-                    >
-                      Mark Paid
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onCancelLesson(l)}
-                    className="px-3 py-1.5 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {unpaidLessons.length > 0 && (
-        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-amber-200 shadow-sm space-y-4">
-          <h2 className="text-lg font-extrabold text-slate-900">
-            Unpaid Cash Lessons & 48hr Late Cancellation Balances
-          </h2>
-          <div className="divide-y divide-slate-100">
-            {unpaidLessons.map((l) => (
-              <div
-                key={l.id}
-                className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div>
-                  <p className="text-sm font-bold text-slate-900">
-                    {l.pupilName} — £{Number(l.price || 0).toFixed(2)}
-                  </p>
-                  <p className="text-xs text-slate-500">
-                    {formatReadableDate(l.date)} at {l.startTime} •{' '}
-                    {l.paymentStatus || 'Cash Due'}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleMarkLessonPaid(l)}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
-                  >
-                    Mark Paid
-                  </button>
-                  {l.lateCancellationFeeOwed && (
-                    <button
-                      type="button"
-                      onClick={() => handleWaiveLateFee(l)}
-                      className="px-3 py-1.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-bold"
-                    >
-                      Waive Fee
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ============================================================================
-// INSTRUCTOR VIEW 2: DIARY & UNAVAILABILITY MANAGER
-// ============================================================================
-function GoogleStyleDiaryView({
-  lessons,
-  rotaEvents,
-  unavailability,
-  pupils,
-  schoolSettings,
-  showToast,
-  onCancelLesson,
-}) {
-  const [selectedDate, setSelectedDate] = useState(toLocalDateStr(new Date()));
-  const [blockReason, setBlockReason] = useState('');
-  const [blockAllDay, setBlockAllDay] = useState(false);
-  const [blockStart, setBlockStart] = useState('10:00');
-  const [blockEnd, setBlockEnd] = useState('12:00');
-
-  const [manualPupilId, setManualPupilId] = useState(pupils[0]?.id || '');
-  const [manualTime, setManualTime] = useState('09:00');
-  const [manualDuration, setManualDuration] = useState(60);
-
-  useEffect(() => {
-    if (!manualPupilId && pupils.length > 0) {
-      setManualPupilId(pupils[0].id);
-    }
-  }, [pupils, manualPupilId]);
-
-  const dayLessons = lessons
-    .filter((l) => l.date === selectedDate && l.status !== 'cancelled')
-    .sort((a, b) => a.startTime.localeCompare(b.startTime));
-
-  const dayShifts = rotaEvents.filter((r) => r.date === selectedDate);
-  const dayBlocks = unavailability.filter((u) => u.date === selectedDate);
-
-  const handleAddBlock = async (e) => {
-    e.preventDefault();
-    if (!db) return;
-    await addDoc(collection(db, 'unavailability'), {
-      date: selectedDate,
-      reason: blockReason.trim() || 'Personal Appointment',
-      allDay: blockAllDay,
-      startTime: blockAllDay ? '00:00' : blockStart,
-      endTime: blockAllDay ? '23:59' : blockEnd,
-      createdAt: new Date().toISOString(),
-    });
-    setBlockReason('');
-    showToast(
-      blockAllDay
-        ? `Blocked full day (${formatReadableDate(selectedDate)}).`
-        : `Blocked ${blockStart}–${blockEnd} (plus 1hr buffer before & after).`
-    );
-  };
-
-  const handleDeleteBlock = async (id) => {
-    if (!db) return;
-    await deleteDoc(doc(db, 'unavailability', id));
-    showToast('Removed unavailability block.');
-  };
-
-  const handleAddManualLesson = async (e) => {
-    e.preventDefault();
-    if (!db) return;
-    const pupilObj = pupils.find((p) => p.id === manualPupilId);
-    if (!pupilObj) {
-      showToast('Please select a pupil first.', 'error');
-      return;
-    }
-    const price = getLessonPriceForDuration({
-      durationMinutes: manualDuration,
-      pupil: pupilObj,
-      schoolSettings,
-    });
-    await addDoc(collection(db, 'lessons'), {
-      pupilId: pupilObj.id,
-      pupilName: pupilObj.name,
-      pupilEmail: pupilObj.email,
-      pupilPhone: pupilObj.phone || '',
-      date: selectedDate,
-      startTime: manualTime,
-      endTime: minutesToTime(timeToMinutes(manualTime) + manualDuration),
-      durationMinutes: manualDuration,
-      pickupAddress: pupilObj.pickupAddress || '',
-      status: 'confirmed',
-      price,
-      paid: false,
-      paymentMethod: 'cash',
-      paymentStatus: 'Cash Due on Lesson',
-      createdAt: new Date().toISOString(),
-    });
-    showToast(
-      `Added lesson for ${pupilObj.name} (£${price.toFixed(
-        2
-      )}) on ${formatReadableDate(selectedDate)}.`
-    );
-  };
-
-  return (
-    <div className="space-y-6">
-      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, -1))}
-            className="p-2 rounded-xl border border-slate-200 hover:bg-slate-50"
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
-          <input
-            type="date"
-            value={selectedDate}
-            onChange={(e) => setSelectedDate(e.target.value)}
-            className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-bold text-sm"
-          />
-          <button
-            type="button"
-            onClick={() => setSelectedDate(addDaysToDateStr(selectedDate, 1))}
-            className="p-2 rounded-xl border border-slate-200 hover:bg-slate-50"
-          >
-            <ChevronRight className="w-5 h-5" />
-          </button>
-        </div>
-        <span className="text-sm font-extrabold text-slate-900">
-          {formatReadableDate(selectedDate)}
-        </span>
-      </div>
-
-      <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-        <h2 className="text-lg font-extrabold text-slate-900">
-          Schedule for {formatReadableDate(selectedDate)}
-        </h2>
-
-        {dayShifts.map((s) => {
-          const bufStart = minutesToTime(
-            Math.max(0, Number(s.startMinutes || 0) - 60)
-          );
-          const bufEnd = minutesToTime(
-            Math.min(1440, Number(s.endMinutes || 0) + 60)
-          );
-          return (
-            <div
-              key={s.id}
-              className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-900"
-            >
-              <p className="font-extrabold">
-                Work Shift: {s.title || 'Connecteam Shift'}
-              </p>
-              <p className="mt-0.5">
-                {s.allDay
-                  ? 'All Day Shift'
-                  : `${minutesToTime(s.startMinutes)}–${minutesToTime(
-                      s.endMinutes
-                    )} (Pupil bookings blocked ${bufStart}–${bufEnd} incl. 1hr buffer)`}
-              </p>
-            </div>
-          );
-        })}
-
-        {dayBlocks.map((b) => {
-          const bufStart = minutesToTime(
-            Math.max(0, timeToMinutes(b.startTime) - 60)
-          );
-          const bufEnd = minutesToTime(
-            Math.min(1440, timeToMinutes(b.endTime) + 60)
-          );
-          return (
-            <div
-              key={b.id}
-              className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center justify-between gap-3"
-            >
-              <div>
-                <p className="font-extrabold">Blocked: {b.reason}</p>
-                <p className="mt-0.5">
-                  {b.allDay
-                    ? 'All Day Unavailable'
-                    : `${b.startTime}–${b.endTime} (Pupils blocked ${bufStart}–${bufEnd} with 1hr buffer before & after)`}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleDeleteBlock(b.id)}
-                className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold hover:bg-amber-100"
-              >
-                Remove
-              </button>
-            </div>
-          );
-        })}
-
-        {dayLessons.length === 0 &&
-        dayShifts.length === 0 &&
-        dayBlocks.length === 0 ? (
-          <p className="text-sm text-slate-500 py-4">
-            No lessons, shifts, or blocks scheduled on this day.
-          </p>
-        ) : (
-          <div className="space-y-2.5">
-            {dayLessons.map((l) => (
-              <div
-                key={l.id}
-                className="p-3.5 rounded-xl bg-blue-50/70 border border-blue-200 flex flex-wrap items-center justify-between gap-3"
-              >
-                <div>
-                  <p className="text-sm font-extrabold text-slate-900">
-                    {l.startTime}–{l.endTime} • {l.pupilName}
-                  </p>
-                  <p className="text-xs text-slate-600">
-                    {l.pickupAddress || 'Standard pick-up'} •{' '}
-                    {l.paid ? 'Paid' : `Cash £${Number(l.price || 0).toFixed(2)}`}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onCancelLesson(l)}
-                  className="px-3 py-1.5 rounded-xl bg-white border border-red-200 text-red-600 text-xs font-bold hover:bg-red-50"
-                >
-                  Cancel Lesson
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <form
-          onSubmit={handleAddBlock}
-          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4"
-        >
-          <div>
-            <h3 className="text-base font-extrabold text-slate-900">
-              Block Out Unavailable Time
-            </h3>
-            <p className="text-xs text-slate-500">
-              Timed appointments automatically block 1 hour before and 1 hour after so pupils cannot book too close to your appointment.
-            </p>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              Reason / Appointment
-            </label>
-            <input
-              type="text"
-              value={blockReason}
-              onChange={(e) => setBlockReason(e.target.value)}
-              placeholder="e.g. Dentist / MOT / Personal"
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-            />
-          </div>
-
-          <label className="inline-flex items-center gap-2.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={blockAllDay}
-              onChange={(e) => setBlockAllDay(e.target.checked)}
-              className="w-4 h-4 rounded"
-            />
-            <span className="text-xs font-bold text-slate-800">
-              Block Entire Day
-            </span>
-          </label>
-
-          {!blockAllDay && (
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                  Start Time
-                </label>
-                <input
-                  type="time"
-                  value={blockStart}
-                  onChange={(e) => setBlockStart(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                  End Time
-                </label>
-                <input
-                  type="time"
-                  value={blockEnd}
-                  onChange={(e) => setBlockEnd(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-                />
-              </div>
-            </div>
-          )}
-
-          <button
-            type="submit"
-            className="w-full py-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow"
-          >
-            Save Unavailable Block
-          </button>
-        </form>
-
-        <form
-          onSubmit={handleAddManualLesson}
-          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4"
-        >
-          <div>
-            <h3 className="text-base font-extrabold text-slate-900">
-              Add Lesson to Diary
-            </h3>
-            <p className="text-xs text-slate-500">
-              Manually schedule a lesson on {formatReadableDate(selectedDate)}.
-            </p>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              Pupil
-            </label>
-            <select
-              value={manualPupilId}
-              onChange={(e) => setManualPupilId(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-            >
-              {pupils.length === 0 && (
-                <option value="">No pupils registered</option>
-              )}
-              {pupils.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                Start Time
-              </label>
-              <input
-                type="time"
-                value={manualTime}
-                onChange={(e) => setManualTime(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                Duration
-              </label>
-              <select
-                value={manualDuration}
-                onChange={(e) => setManualDuration(Number(e.target.value))}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-              >
-                <option value={60}>
-                  1 Hour (£
-                  {getLessonPriceForDuration({
-                    durationMinutes: 60,
-                    pupil: pupils.find((p) => p.id === manualPupilId),
-                    schoolSettings,
-                  }).toFixed(2)}
-                  )
-                </option>
-                <option value={90}>
-                  1.5 Hours (£
-                  {getLessonPriceForDuration({
-                    durationMinutes: 90,
-                    pupil: pupils.find((p) => p.id === manualPupilId),
-                    schoolSettings,
-                  }).toFixed(2)}
-                  )
-                </option>
-                <option value={120}>
-                  2 Hours (£
-                  {getLessonPriceForDuration({
-                    durationMinutes: 120,
-                    pupil: pupils.find((p) => p.id === manualPupilId),
-                    schoolSettings,
-                  }).toFixed(2)}
-                  )
-                </option>
-              </select>
-            </div>
-          </div>
-
-          <button
-            type="submit"
-            className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow"
-          >
-            Add Lesson to Schedule
-          </button>
-        </form>
-      </div>
-    </div>
-  );
-}
-
-// ============================================================================
-// INSTRUCTOR VIEW 3: PUPILS DIRECTORY, PAYMENTS & SYLLABUS TRACKER
-// ============================================================================
-function InstructorPupilsDirectoryView({
-  pupils,
-  lessons,
-  schoolSettings,
-  showToast,
-}) {
-  const [selectedPupilId, setSelectedPupilId] = useState(pupils[0]?.id || '');
-  const [custom1hInput, setCustom1hInput] = useState('');
-  const [custom15hInput, setCustom15hInput] = useState('');
-  const [custom2hInput, setCustom2hInput] = useState('');
-
-  useEffect(() => {
-    if (!selectedPupilId && pupils.length > 0) {
-      setSelectedPupilId(pupils[0].id);
-    }
-  }, [pupils, selectedPupilId]);
-
-  const activePupil = pupils.find((p) => p.id === selectedPupilId) || null;
-
-  useEffect(() => {
-    if (activePupil) {
-      setCustom1hInput(
-        String(
-          getLessonPriceForDuration({
-            durationMinutes: 60,
-            pupil: activePupil,
-            schoolSettings,
-          })
-        )
-      );
-      setCustom15hInput(
-        String(
-          getLessonPriceForDuration({
-            durationMinutes: 90,
-            pupil: activePupil,
-            schoolSettings,
-          })
-        )
-      );
-      setCustom2hInput(
-        String(
-          getLessonPriceForDuration({
-            durationMinutes: 120,
-            pupil: activePupil,
-            schoolSettings,
-          })
-        )
-      );
-    }
-  }, [activePupil, schoolSettings]);
-
-  const pupilLessons = useMemo(
-    () =>
-      lessons
-        .filter((l) => l.pupilId === activePupil?.id)
-        .sort((a, b) =>
-          `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`)
-        ),
-    [lessons, activePupil?.id]
-  );
-
-  const handleUpdateSyllabus = async (updatedProgress) => {
-    if (!db || !activePupil) return;
-    await updateDoc(doc(db, 'pupils', activePupil.id), {
-      syllabusProgress: updatedProgress,
-    });
-  };
-
-  const handleSavePupilRates = async () => {
-    if (!db || !activePupil) return;
-    const r1 = Math.max(1, Number(custom1hInput) || 38);
-    const r15 = Math.max(1, Number(custom15hInput) || 57);
-    const r2 = Math.max(1, Number(custom2hInput) || 76);
-    await updateDoc(doc(db, 'pupils', activePupil.id), {
-      hourlyRate: r1,
-      customRate1h: r1,
-      customRate15h: r15,
-      customRate2h: r2,
-    });
-    showToast(
-      `Updated ${activePupil.name}'s rates (1h: £${r1}, 1.5h: £${r15}, 2h: £${r2}).`
-    );
-  };
-
-  const handleToggleLicenceVerified = async () => {
-    if (!db || !activePupil) return;
-    const nextVal = !activePupil.licenceVerified;
-    await updateDoc(doc(db, 'pupils', activePupil.id), {
-      licenceVerified: nextVal,
-    });
-    showToast(
-      nextVal
-        ? `Marked ${activePupil.name}'s driving licence as verified.`
-        : `Reset licence verification for ${activePupil.name}.`
-    );
-  };
-
-  if (pupils.length === 0) {
-    return (
-      <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center text-slate-500">
-        No pupils have registered yet.
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-6">
-      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <label className="text-xs font-bold uppercase text-slate-500">
-            Select Pupil:
-          </label>
-          <select
-            value={selectedPupilId}
-            onChange={(e) => setSelectedPupilId(e.target.value)}
-            className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-extrabold text-sm"
-          >
-            {pupils.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {activePupil && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="px-3 py-1.5 rounded-full bg-slate-100 font-bold text-slate-700">
-              {activePupil.transmission || 'Manual'} • {activePupil.postcode}
-            </span>
-            <button
-              type="button"
-              onClick={handleToggleLicenceVerified}
-              className={`px-3 py-1.5 rounded-full font-bold ${
-                activePupil.licenceVerified
-                  ? 'bg-emerald-100 text-emerald-800'
-                  : 'bg-amber-100 text-amber-800'
-              }`}
-            >
-              {activePupil.licenceVerified
-                ? '✓ Licence Verified'
-                : 'Verify Licence'}
-            </button>
-          </div>
-        )}
-      </div>
-
-      {activePupil && (
-        <>
-          <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-            <div className="space-y-1">
-              <p className="font-bold uppercase text-slate-400">Contact</p>
-              <p className="font-bold text-slate-900 text-sm">
-                {activePupil.name}
-              </p>
-              <p className="text-slate-600">{activePupil.email}</p>
-              <p className="text-slate-600">{activePupil.phone || 'No phone'}</p>
-              <p className="text-slate-600">{activePupil.pickupAddress}</p>
-            </div>
-
-            <div className="space-y-1">
-              <p className="font-bold uppercase text-slate-400">
-                DVSA Licence Details
-              </p>
-              <p className="text-slate-700">
-                Driver No:{' '}
-                <strong className="font-mono">
-                  {activePupil.licenceNumber || 'Not entered'}
-                </strong>
-              </p>
-              <p className="text-slate-700">
-                Check Code:{' '}
-                <strong className="font-mono">
-                  {activePupil.dvlaCheckCode || 'Not sent'}
-                </strong>
-              </p>
-              <p className="text-slate-700">
-                Glasses/Lenses:{' '}
-                <strong>{activePupil.wearsGlasses ? 'Yes' : 'No'}</strong>
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <p className="font-bold uppercase text-slate-400">
-                Pupil Lesson Rates (£)
-              </p>
-              <div className="grid grid-cols-3 gap-1.5">
-                <div>
-                  <span className="block text-[10px] font-bold text-slate-500">
-                    1 Hr
-                  </span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={custom1hInput}
-                    onChange={(e) => setCustom1hInput(e.target.value)}
-                    className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-xs"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] font-bold text-slate-500">
-                    1.5 Hrs
-                  </span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={custom15hInput}
-                    onChange={(e) => setCustom15hInput(e.target.value)}
-                    className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-xs"
-                  />
-                </div>
-                <div>
-                  <span className="block text-[10px] font-bold text-slate-500">
-                    2 Hrs
-                  </span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={custom2hInput}
-                    onChange={(e) => setCustom2hInput(e.target.value)}
-                    className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-bold text-xs"
-                  />
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={handleSavePupilRates}
-                className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold"
-              >
-                Save Pupil Rates
-              </button>
-              <p className="text-slate-500">
-                Block Hours Remaining:{' '}
-                <strong>
-                  {Number(activePupil.blockHoursRemaining || 0)} hrs
-                </strong>
-              </p>
-            </div>
-          </div>
-
-          <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-3">
-            <h3 className="text-base font-extrabold text-slate-900">
-              Lesson & Payment History ({pupilLessons.length})
-            </h3>
-            {pupilLessons.length === 0 ? (
-              <p className="text-xs text-slate-500">No lessons recorded yet.</p>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {pupilLessons.slice(0, 10).map((l) => (
-                  <div
-                    key={l.id}
-                    className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <span>
-                      <strong>{formatReadableDate(l.date)}</strong> ({l.startTime}–
-                      {l.endTime}) • {l.status}
-                    </span>
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full font-bold ${
-                        l.paid
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-amber-100 text-amber-800'
-                      }`}
-                    >
-                      {l.paymentStatus || (l.paid ? 'Paid' : `£${l.price} Due`)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <SyllabusFlowchartView
-            currentUser={activePupil}
-            editable={true}
-            onUpdateProgress={handleUpdateSyllabus}
-          />
-        </>
-      )}
-    </div>
-  );
-}
-
-// ============================================================================
-// INSTRUCTOR VIEW 4: SETTINGS, SECURITY (PIN/BIOMETRICS), PRICING, ROTA, TERMS
+// INSTRUCTOR VIEW 4: SETTINGS, SECURITY (BIOMETRICS), PRICING, ROTA, TERMS
 // ============================================================================
 function InstructorSettingsView({
   currentUser,
@@ -4214,7 +3845,6 @@ function InstructorSettingsView({
     h2: schoolSettings.stripeLinks?.h2 || '',
     block10: schoolSettings.stripeLinks?.block10 || '',
   });
-  const [instPin, setInstPin] = useState(currentUser?.pin || '');
   const [syncing, setSyncing] = useState(false);
 
   const handleSaveSettings = async (e) => {
@@ -4243,19 +3873,6 @@ function InstructorSettingsView({
     showToast(
       `Lesson pricing saved (1h: £${clean1h}, 1.5h: £${clean15h}, 2h: £${clean2h}, 10-Block: £${cleanBlock10}).`
     );
-  };
-
-  const handleSaveInstructorSecurity = async () => {
-    if (instPin && !/^\d{4}$/.test(instPin.trim())) {
-      showToast('PIN must be 4 digits.', 'error');
-      return;
-    }
-    if (db && currentUser?.id) {
-      await updateDoc(doc(db, 'instructors', currentUser.id), {
-        pin: instPin.trim(),
-      });
-    }
-    showToast('Instructor 4-digit PIN saved.');
   };
 
   const handleEnableInstructorBiometrics = async () => {
@@ -4293,41 +3910,17 @@ function InstructorSettingsView({
 
   return (
     <div className="space-y-6">
-      {/* Instructor Quick Sign-In Security (PIN & Biometrics) */}
       <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
         <div>
           <h2 className="text-lg font-extrabold text-slate-900">
-            My Quick Sign-In Security (4-Digit PIN & Biometrics)
+            My Quick Sign-In Security (Biometrics)
           </h2>
           <p className="text-xs text-slate-500">
-            Configure your 4-digit PIN or Face ID / Touch ID on this device for fast sign-in.
+            Configure Face ID / Touch ID on this device for fast sign-in.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-end gap-3">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              4-Digit Quick PIN
-            </label>
-            <input
-              type="text"
-              inputMode="numeric"
-              maxLength={4}
-              value={instPin}
-              onChange={(e) =>
-                setInstPin(e.target.value.replace(/\D/g, '').slice(0, 4))
-              }
-              placeholder="e.g. 2026"
-              className="w-32 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm"
-            />
-          </div>
-          <button
-            type="button"
-            onClick={handleSaveInstructorSecurity}
-            className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs"
-          >
-            Save PIN
-          </button>
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={handleEnableInstructorBiometrics}
@@ -4342,7 +3935,6 @@ function InstructorSettingsView({
       </div>
 
       <form onSubmit={handleSaveSettings} className="space-y-6">
-        {/* Separate Pricing for 1hr, 1.5hr, 2hr & 10-Hour Block */}
         <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
           <div>
             <h2 className="text-lg font-extrabold text-slate-900">
@@ -4404,7 +3996,6 @@ function InstructorSettingsView({
           </div>
         </div>
 
-        {/* Connecteam / Work Rota Sync */}
         <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -4459,7 +4050,6 @@ function InstructorSettingsView({
           </div>
         </div>
 
-        {/* Optional Fallback Stripe Payment Links */}
         <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
           <div>
             <h2 className="text-lg font-extrabold text-slate-900">
@@ -4509,7 +4099,6 @@ function InstructorSettingsView({
           </div>
         </div>
 
-        {/* Pupil Terms & Conditions */}
         <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-extrabold text-slate-900">
