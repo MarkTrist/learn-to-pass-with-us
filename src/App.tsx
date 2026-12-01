@@ -10,6 +10,7 @@ import {
   Send,
   Car,
   BookOpen,
+  MessageSquare,
   ChevronLeft,
   ChevronRight,
   RefreshCw,
@@ -4324,6 +4325,452 @@ function InstructorSettingsView({
             <Trash2 className="w-4 h-4" />
             Delete My Instructor Account
           </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// PUPIL VIEW 1: BOOK LESSONS (SINGLE, REPEAT, OR 10-HOUR BLOCK)
+// ============================================================================
+function PupilBookingView({
+  currentUser,
+  lessons,
+  rotaEvents,
+  unavailability,
+  schoolSettings,
+  onBookLessons,
+  onGoToProfile,
+}) {
+  const [selectedDate, setSelectedDate] = useState(() =>
+    addDaysToDateStr(toLocalDateStr(new Date()), 1)
+  );
+  const [durationMinutes, setDurationMinutes] = useState(60);
+  const [selectedSlot, setSelectedSlot] = useState('');
+  const [bookingMode, setBookingMode] = useState('single'); // 'single' | 'repeat4' | 'block10'
+  const [pickupChoice, setPickupChoice] = useState(
+    currentUser.pickupAddress || ''
+  );
+  const [notes, setNotes] = useState('');
+  const [paymentChoice, setPaymentChoice] = useState('cash');
+  const [submitting, setSubmitting] = useState(false);
+
+  const slots = useMemo(
+    () =>
+      computeSlotAvailability({
+        dateStr: selectedDate,
+        durationMinutes,
+        lessons,
+        rotaEvents,
+        unavailability,
+        workingHours: schoolSettings.workingHours,
+      }),
+    [
+      selectedDate,
+      durationMinutes,
+      lessons,
+      rotaEvents,
+      unavailability,
+      schoolSettings.workingHours,
+    ]
+  );
+
+  useEffect(() => {
+    setSelectedSlot('');
+  }, [selectedDate, durationMinutes]);
+
+  const datesList = useMemo(() => {
+    if (bookingMode === 'repeat4') {
+      return [0, 7, 14, 21].map((offset) =>
+        addDaysToDateStr(selectedDate, offset)
+      );
+    }
+    if (bookingMode === 'block10') {
+      const sessionsCount = Math.max(1, Math.floor(600 / durationMinutes));
+      return Array.from({ length: sessionsCount }, (_, idx) =>
+        addDaysToDateStr(selectedDate, idx * 7)
+      );
+    }
+    return [selectedDate];
+  }, [bookingMode, selectedDate, durationMinutes]);
+
+  const singleLessonPrice = getLessonPriceForDuration({
+    durationMinutes,
+    pupil: currentUser,
+    schoolSettings,
+  });
+
+  const totalCost =
+    bookingMode === 'block10'
+      ? Number(schoolSettings.block10Rate ?? 360)
+      : Math.round(singleLessonPrice * datesList.length * 100) / 100;
+
+  const blockCredits = Number(currentUser.blockHoursRemaining || 0);
+  const hoursNeeded = (durationMinutes / 60) * datesList.length;
+  const hasEnoughBlockCredit = blockCredits >= hoursNeeded;
+
+  const handleConfirmBooking = async (e) => {
+    e.preventDefault();
+    if (!selectedSlot) return;
+    setSubmitting(true);
+    try {
+      await onBookLessons({
+        datesList,
+        startTime: selectedSlot,
+        durationMinutes,
+        pickupAddress: pickupChoice || currentUser.pickupAddress || '',
+        notes,
+        paymentChoice,
+      });
+      setSelectedSlot('');
+      setNotes('');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {!currentUser.licenceVerified && (
+        <div className="bg-amber-50 border border-amber-200 p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs sm:text-sm text-amber-900">
+            <strong>Reminder:</strong> Please make sure your UK Driving Licence
+            number & DVSA Check Code are entered before your first lesson.
+          </div>
+          <button
+            type="button"
+            onClick={onGoToProfile}
+            className="px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold"
+          >
+            Update Licence Details
+          </button>
+        </div>
+      )}
+
+      <form
+        onSubmit={handleConfirmBooking}
+        className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-lg font-extrabold text-slate-900">
+              Book a Driving Lesson
+            </h2>
+            <p className="text-xs text-slate-500">
+              Choose your lesson length, date, and an available time slot.
+            </p>
+          </div>
+          {blockCredits > 0 && (
+            <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold">
+              Block Balance: {blockCredits} hrs
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {[
+            { mins: 60, label: '1 Hour' },
+            { mins: 90, label: '1.5 Hours' },
+            { mins: 120, label: '2 Hours' },
+          ].map((opt) => {
+            const optPrice = getLessonPriceForDuration({
+              durationMinutes: opt.mins,
+              pupil: currentUser,
+              schoolSettings,
+            });
+            return (
+              <button
+                key={opt.mins}
+                type="button"
+                onClick={() => setDurationMinutes(opt.mins)}
+                className={`p-3.5 rounded-xl border text-left transition ${
+                  durationMinutes === opt.mins
+                    ? 'border-blue-600 bg-blue-50 text-blue-900 shadow-sm'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span className="block font-extrabold text-sm">{opt.label}</span>
+                <span className="text-xs font-bold text-slate-500">
+                  £{optPrice.toFixed(2)} per lesson
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Lesson Date
+            </label>
+            <input
+              type="date"
+              min={toLocalDateStr(new Date())}
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+              className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Booking Frequency
+            </label>
+            <select
+              value={bookingMode}
+              onChange={(e) => setBookingMode(e.target.value)}
+              className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+            >
+              <option value="single">Single Lesson</option>
+              <option value="repeat4">Weekly Repeat (4 Weeks)</option>
+              <option value="block10">
+                10-Hour Block (£{schoolSettings.block10Rate ?? 360})
+              </option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-bold text-slate-700 uppercase mb-2">
+            Available Start Times on {formatReadableDate(selectedDate)}
+          </label>
+          {slots.filter((s) => s.available).length === 0 ? (
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
+              No free slots available on this date for a{' '}
+              {formatDurationLabel(durationMinutes)} lesson. Try another day!
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+              {slots
+                .filter((s) => s.available)
+                .map((slot) => (
+                  <button
+                    key={slot.startTime}
+                    type="button"
+                    onClick={() => setSelectedSlot(slot.startTime)}
+                    className={`py-2.5 px-3 rounded-xl border text-xs font-extrabold transition ${
+                      selectedSlot === slot.startTime
+                        ? 'bg-blue-600 border-blue-600 text-white shadow'
+                        : 'bg-white border-slate-300 text-slate-800 hover:border-blue-400'
+                    }`}
+                  >
+                    {slot.startTime}
+                  </button>
+                ))}
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Pick-Up Address
+            </label>
+            <select
+              value={pickupChoice}
+              onChange={(e) => setPickupChoice(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+            >
+              {currentUser.pickupAddress && (
+                <option value={currentUser.pickupAddress}>
+                  Home: {currentUser.pickupAddress}
+                </option>
+              )}
+              {(currentUser.savedLocations || []).map((loc, idx) => (
+                <option key={idx} value={`${loc.address}, ${loc.postcode}`}>
+                  {loc.label}: {loc.address} ({loc.postcode})
+                </option>
+              ))}
+              {!currentUser.pickupAddress &&
+                (currentUser.savedLocations || []).length === 0 && (
+                  <option value="">Default saved pick-up address</option>
+                )}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              Payment Option
+            </label>
+            <select
+              value={paymentChoice}
+              onChange={(e) => setPaymentChoice(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-bold"
+            >
+              <option value="cash">Pay Cash on Lesson (£{totalCost.toFixed(2)})</option>
+              <option value="stripe_online">
+                Pay Online Now via Stripe (£{totalCost.toFixed(2)})
+              </option>
+              {hasEnoughBlockCredit && (
+                <option value="block_credit">
+                  Use 10-Hour Block Credit ({hoursNeeded} hrs)
+                </option>
+              )}
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+            Lesson Focus / Notes (Optional)
+          </label>
+          <input
+            type="text"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="e.g. Roundabouts, parallel parking, or test prep"
+            className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
+          />
+        </div>
+
+        <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100">
+          <div className="text-xs text-slate-600">
+            {datesList.length > 1 ? (
+              <span>
+                Booking <strong>{datesList.length} weekly lessons</strong> •
+                Total: <strong>£{totalCost.toFixed(2)}</strong>
+              </span>
+            ) : (
+              <span>
+                Total: <strong>£{totalCost.toFixed(2)}</strong>
+              </span>
+            )}
+          </div>
+          <button
+            type="submit"
+            disabled={!selectedSlot || submitting}
+            className="px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-extrabold text-sm shadow"
+          >
+            {submitting
+              ? 'Booking...'
+              : paymentChoice === 'stripe_online'
+              ? `Continue to Online Payment (£${totalCost.toFixed(2)}) →`
+              : 'Confirm Lesson Booking'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+// ============================================================================
+// PUPIL VIEW 2: MY LESSONS & CANCELLATION POLICY
+// ============================================================================
+function PupilLessonDiaryAndCostsView({ currentUser, lessons, onCancelLesson }) {
+  const [confirmCancelId, setConfirmCancelId] = useState('');
+
+  const myLessons = useMemo(
+    () =>
+      lessons
+        .filter((l) => l.pupilId === currentUser.id)
+        .sort((a, b) =>
+          `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`)
+        ),
+    [lessons, currentUser.id]
+  );
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <div>
+          <h2 className="text-lg font-extrabold text-slate-900">
+            My Driving Lessons
+          </h2>
+          <p className="text-xs text-slate-500">
+            A minimum of 48 hours&apos; notice is required to cancel or
+            reschedule without charge.
+          </p>
+        </div>
+
+        {myLessons.length === 0 ? (
+          <p className="text-sm text-slate-500 py-6 text-center">
+            You haven&apos;t booked any lessons yet. Head to Book Lessons to
+            schedule your first session!
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {myLessons.map((l) => {
+              const isCancelled = l.status === 'cancelled';
+              const hrsLeft = hoursUntilLesson(l.date, l.startTime);
+              const within48 = hrsLeft < 48;
+
+              return (
+                <div
+                  key={l.id}
+                  className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div>
+                    <p className="font-extrabold text-sm text-slate-900">
+                      {formatReadableDate(l.date)} • {l.startTime}–{l.endTime} (
+                      {formatDurationLabel(Number(l.durationMinutes || 60))})
+                    </p>
+                    {l.pickupAddress && (
+                      <p className="text-xs text-slate-500">
+                        Pick-up: {l.pickupAddress}
+                      </p>
+                    )}
+                    <span
+                      className={`inline-block mt-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                        isCancelled
+                          ? 'bg-red-100 text-red-800'
+                          : l.paid
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {isCancelled
+                        ? l.paymentStatus || 'Cancelled'
+                        : l.paid
+                        ? l.paymentStatus || 'Paid'
+                        : `Cash Due: £${Number(l.price || 0).toFixed(2)}`}
+                    </span>
+                  </div>
+
+                  {!isCancelled && (
+                    <div>
+                      {confirmCancelId === l.id ? (
+                        <div className="p-3 rounded-xl bg-red-50 border border-red-200 space-y-2 max-w-xs">
+                          <p className="text-[11px] font-bold text-red-900">
+                            {within48
+                              ? 'This lesson is within 48 hours and will still be charged in full under our T&Cs.'
+                              : 'Cancel this lesson with over 48 hours notice?'}
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCancelId('')}
+                              className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-[11px] font-bold text-slate-700"
+                            >
+                              Keep
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmCancelId('');
+                                onCancelLesson(l);
+                              }}
+                              className="px-3 py-1 rounded-lg bg-red-600 text-white text-[11px] font-bold"
+                            >
+                              Confirm Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCancelId(l.id)}
+                          className="px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold"
+                        >
+                          Cancel Lesson
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
     </div>
