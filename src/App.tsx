@@ -21,7 +21,7 @@ import {
   Lock,
   CalendarDays,
   Fingerprint,
-  MessageSquare,
+  Trash2,
 } from 'lucide-react';
 import { initializeApp, getApps } from 'firebase/app';
 import {
@@ -1629,6 +1629,57 @@ export default function App() {
     }
   };
 
+  const handleDeletePupilAccount = async (pupilToDelete) => {
+    if (!pupilToDelete?.id) return;
+    try {
+      if (db) {
+        await deleteDoc(doc(db, 'pupils', pupilToDelete.id));
+        const pupilLessons = lessons.filter((l) => l.pupilId === pupilToDelete.id);
+        await Promise.all(
+          pupilLessons.map((l) => deleteDoc(doc(db, 'lessons', l.id)))
+        );
+        const pupilMsgs = messages.filter((m) => m.pupilId === pupilToDelete.id);
+        await Promise.all(
+          pupilMsgs.map((m) => deleteDoc(doc(db, 'messages', m.id)))
+        );
+      } else {
+        setPupils((prev) => prev.filter((p) => p.id !== pupilToDelete.id));
+        setLessons((prev) => prev.filter((l) => l.pupilId !== pupilToDelete.id));
+        setMessages((prev) => prev.filter((m) => m.pupilId !== pupilToDelete.id));
+      }
+
+      if (currentUser?.role === 'pupil' && currentUser.id === pupilToDelete.id) {
+        localStorage.removeItem('ltpwu_biometric_profile');
+        handleLogout();
+        showToast('Your pupil account has been permanently deleted.', 'info');
+      } else {
+        showToast(`Deleted pupil profile: ${pupilToDelete.name}.`);
+      }
+    } catch (err) {
+      console.error('Delete pupil account failed:', err);
+      showToast('Could not delete pupil profile. Please try again.', 'error');
+    }
+  };
+
+  const handleDeleteInstructorAccount = async (instructorToDelete) => {
+    if (!instructorToDelete?.id) return;
+    try {
+      if (db) {
+        await deleteDoc(doc(db, 'instructors', instructorToDelete.id));
+      } else {
+        setInstructors((prev) =>
+          prev.filter((i) => i.id !== instructorToDelete.id)
+        );
+      }
+      localStorage.removeItem('ltpwu_biometric_profile');
+      handleLogout();
+      showToast('Your instructor account has been permanently deleted.', 'info');
+    } catch (err) {
+      console.error('Delete instructor account failed:', err);
+      showToast('Could not delete instructor account.', 'error');
+    }
+  };
+
   const unreadMessagesCount = useMemo(() => {
     if (!currentUser) return 0;
     if (currentUser.role === 'instructor') {
@@ -2398,6 +2449,7 @@ export default function App() {
               <InstructorPupilsDirectoryView
                 pupils={pupils}
                 schoolSettings={schoolSettings}
+                onDeletePupil={handleDeletePupilAccount}
                 showToast={showToast}
               />
             )}
@@ -2415,6 +2467,9 @@ export default function App() {
                 schoolSettings={schoolSettings}
                 rotaEvents={rotaEvents}
                 syncRotaFromUrl={syncRotaFromUrl}
+                onDeleteOwnAccount={() =>
+                  handleDeleteInstructorAccount(currentUser)
+                }
                 showToast={showToast}
               />
             )}
@@ -2458,6 +2513,7 @@ export default function App() {
               <PupilProfileAndLicenceView
                 currentUser={currentUser}
                 schoolSettings={schoolSettings}
+                onDeleteOwnAccount={() => handleDeletePupilAccount(currentUser)}
                 showToast={showToast}
               />
             )}
@@ -3047,6 +3103,7 @@ function GoogleStyleDiaryView({
 function InstructorPupilsDirectoryView({
   pupils,
   schoolSettings,
+  onDeletePupil,
   showToast,
 }) {
   const [selectedPupilId, setSelectedPupilId] = useState(pupils[0]?.id || '');
@@ -3057,9 +3114,11 @@ function InstructorPupilsDirectoryView({
   const [custom15h, setCustom15h] = useState('');
   const [custom2h, setCustom2h] = useState('');
   const [blockHoursAdd, setBlockHoursAdd] = useState('10');
+  const [confirmDeletePupilId, setConfirmDeletePupilId] = useState('');
 
   useEffect(() => {
     if (selectedPupil) {
+      setConfirmDeletePupilId('');
       setCustom1h(
         selectedPupil.customRate1h !== undefined
           ? String(selectedPupil.customRate1h)
@@ -3268,6 +3327,46 @@ function InstructorPupilsDirectoryView({
                 + Credit Block Hours
               </button>
             </div>
+
+            <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              {confirmDeletePupilId === selectedPupil.id ? (
+                <div className="w-full p-3.5 rounded-xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-xs font-bold text-red-900">
+                    Permanently delete {selectedPupil.name}&apos;s profile,
+                    lessons, and messages?
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeletePupilId('')}
+                      className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-xs font-bold text-slate-700"
+                    >
+                      Keep Profile
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeletePupilId('');
+                        onDeletePupil(selectedPupil);
+                      }}
+                      className="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Yes, Delete Pupil
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeletePupilId(selectedPupil.id)}
+                  className="px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Pupil Profile
+                </button>
+              )}
+            </div>
           </div>
 
           <div>
@@ -3417,7 +3516,12 @@ function MessagesView({ currentUser, pupils, messages, showToast }) {
 // ============================================================================
 // PUPIL VIEW 4: MY UK DRIVING LICENCE, BIOMETRICS, LOCATIONS
 // ============================================================================
-function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) {
+function PupilProfileAndLicenceView({
+  currentUser,
+  schoolSettings,
+  onDeleteOwnAccount,
+  showToast,
+}) {
   const [licenceNumber, setLicenceNumber] = useState(
     currentUser.licenceNumber || ''
   );
@@ -3434,6 +3538,7 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
   const [locLabel, setLocLabel] = useState('');
   const [locAddress, setLocAddress] = useState('');
   const [locPostcode, setLocPostcode] = useState('PO19');
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
 
   const handleSaveLicence = async (sendToInstructor = false) => {
     const cleanNum = licenceNumber.trim().toUpperCase();
@@ -3722,6 +3827,52 @@ function PupilProfileAndLicenceView({ currentUser, schoolSettings, showToast }) 
           {schoolSettings.termsText || DEFAULT_TERMS_TEXT}
         </div>
       </div>
+
+      <div className="bg-white p-6 rounded-2xl border border-red-200 shadow-sm space-y-3">
+        <div>
+          <h3 className="text-base font-extrabold text-red-700">
+            Delete My Pupil Account
+          </h3>
+          <p className="text-xs text-slate-600">
+            Permanently remove your pupil profile, progress tracker, and lesson
+            history from Learn To Pass With Us.
+          </p>
+        </div>
+
+        {confirmDeleteAccount ? (
+          <div className="p-4 rounded-xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs font-bold text-red-900">
+              Are you sure? This action cannot be undone.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteAccount(false)}
+                className="px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-xs font-bold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={onDeleteOwnAccount}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Permanently Delete My Account
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setConfirmDeleteAccount(true)}
+            className="px-4 py-2.5 rounded-xl border border-red-300 text-red-600 hover:bg-red-50 text-xs font-bold inline-flex items-center gap-1.5"
+          >
+            <Trash2 className="w-4 h-4" />
+            Delete My Account
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -3822,6 +3973,7 @@ function InstructorSettingsView({
   schoolSettings,
   rotaEvents,
   syncRotaFromUrl,
+  onDeleteOwnAccount,
   showToast,
 }) {
   const initial1h = Number(schoolSettings.rate1h ?? schoolSettings.hourlyRate ?? 38);
@@ -3846,6 +3998,7 @@ function InstructorSettingsView({
     block10: schoolSettings.stripeLinks?.block10 || '',
   });
   const [syncing, setSyncing] = useState(false);
+  const [confirmDeleteInstructor, setConfirmDeleteInstructor] = useState(false);
 
   const handleSaveSettings = async (e) => {
     e.preventDefault();
@@ -4127,430 +4280,50 @@ function InstructorSettingsView({
           Save All Settings
         </button>
       </form>
-    </div>
-  );
-}
 
-// ============================================================================
-// PUPIL VIEW 1: LESSON BOOKING HOMEPAGE
-// ============================================================================
-function PupilBookingView({
-  currentUser,
-  lessons,
-  rotaEvents,
-  unavailability,
-  schoolSettings,
-  onBookLessons,
-  onGoToProfile,
-}) {
-  const tomorrowStr = addDaysToDateStr(toLocalDateStr(new Date()), 1);
-  const [selectedDate, setSelectedDate] = useState(tomorrowStr);
-  const [durationMinutes, setDurationMinutes] = useState(60);
-  const [selectedTime, setSelectedTime] = useState('');
-  const [repeatWeeks, setRepeatWeeks] = useState(1);
-  const [pickupChoice, setPickupChoice] = useState(
-    currentUser.pickupAddress || ''
-  );
-  const [notes, setNotes] = useState('');
-  const [paymentChoice, setPaymentChoice] = useState('stripe_online');
-  const [submitting, setSubmitting] = useState(false);
+      <div className="bg-white p-6 rounded-2xl border border-red-200 shadow-sm space-y-3">
+        <div>
+          <h3 className="text-base font-extrabold text-red-700">
+            Delete My Instructor Account
+          </h3>
+          <p className="text-xs text-slate-600">
+            Permanently remove your instructor login profile ({currentUser?.email})
+            from Learn To Pass With Us.
+          </p>
+        </div>
 
-  const slots = useMemo(
-    () =>
-      computeSlotAvailability({
-        dateStr: selectedDate,
-        durationMinutes,
-        lessons,
-        rotaEvents,
-        unavailability,
-        workingHours: schoolSettings.workingHours,
-      }),
-    [
-      selectedDate,
-      durationMinutes,
-      lessons,
-      rotaEvents,
-      unavailability,
-      schoolSettings.workingHours,
-    ]
-  );
-
-  const availableSlots = slots.filter((s) => s.available);
-
-  useEffect(() => {
-    if (
-      availableSlots.length > 0 &&
-      !availableSlots.some((s) => s.startTime === selectedTime)
-    ) {
-      setSelectedTime(availableSlots[0].startTime);
-    } else if (availableSlots.length === 0) {
-      setSelectedTime('');
-    }
-  }, [availableSlots, selectedTime]);
-
-  const rate1h = getLessonPriceForDuration({
-    durationMinutes: 60,
-    pupil: currentUser,
-    schoolSettings,
-  });
-  const rate15h = getLessonPriceForDuration({
-    durationMinutes: 90,
-    pupil: currentUser,
-    schoolSettings,
-  });
-  const rate2h = getLessonPriceForDuration({
-    durationMinutes: 120,
-    pupil: currentUser,
-    schoolSettings,
-  });
-  const block10Price = Number(schoolSettings.block10Rate ?? 360);
-
-  const hoursPerLesson = durationMinutes / 60;
-  const pricePerLesson = getLessonPriceForDuration({
-    durationMinutes,
-    pupil: currentUser,
-    schoolSettings,
-  });
-  const totalAmount = Math.round(pricePerLesson * repeatWeeks * 100) / 100;
-  const hasEnoughBlockCredit =
-    Number(currentUser.blockHoursRemaining || 0) >=
-    hoursPerLesson * repeatWeeks;
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (!selectedTime) return;
-    setSubmitting(true);
-    const datesList = Array.from({ length: repeatWeeks }, (_, i) =>
-      addDaysToDateStr(selectedDate, i * 7)
-    );
-    await onBookLessons({
-      datesList,
-      startTime: selectedTime,
-      durationMinutes,
-      pickupAddress: pickupChoice || currentUser.pickupAddress,
-      notes,
-      paymentChoice,
-    });
-    setSubmitting(false);
-  };
-
-  return (
-    <div className="space-y-6">
-      {!currentUser.licenceNumber && (
-        <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs sm:text-sm text-blue-900">
-            <strong>Action Required Before 1st Lesson:</strong> Please add your
-            16-character UK Driving Licence number & DVSA Check Code.
+        {confirmDeleteInstructor ? (
+          <div className="p-4 rounded-xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs font-bold text-red-900">
+              Are you sure you want to delete your instructor profile?
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteInstructor(false)}
+                className="px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-xs font-bold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={onDeleteOwnAccount}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Permanently Delete My Account
+              </button>
+            </div>
           </div>
+        ) : (
           <button
             type="button"
-            onClick={onGoToProfile}
-            className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold"
+            onClick={() => setConfirmDeleteInstructor(true)}
+            className="px-4 py-2.5 rounded-xl border border-red-300 text-red-600 hover:bg-red-50 text-xs font-bold inline-flex items-center gap-1.5"
           >
-            Add Licence Details →
+            <Trash2 className="w-4 h-4" />
+            Delete My Instructor Account
           </button>
-        </div>
-      )}
-
-      <form
-        onSubmit={handleSubmit}
-        className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-5"
-      >
-        <div>
-          <h2 className="text-lg font-extrabold text-slate-900">
-            Book a Driving Lesson
-          </h2>
-          <p className="text-xs text-slate-500">
-            Rates: 1hr £{rate1h.toFixed(2)} • 1.5hrs £{rate15h.toFixed(2)} •
-            2hrs £{rate2h.toFixed(2)} • 10-Hour Block £{block10Price.toFixed(2)}{' '}
-            (Credits remaining:{' '}
-            <strong>{Number(currentUser.blockHoursRemaining || 0)} hrs</strong>)
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              Lesson Date
-            </label>
-            <input
-              type="date"
-              min={toLocalDateStr(new Date())}
-              value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              Duration
-            </label>
-            <select
-              value={durationMinutes}
-              onChange={(e) => setDurationMinutes(Number(e.target.value))}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-            >
-              <option value={60}>1 Hour (£{rate1h.toFixed(2)})</option>
-              <option value={90}>1.5 Hours (£{rate15h.toFixed(2)})</option>
-              <option value={120}>2 Hours (£{rate2h.toFixed(2)})</option>
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              Repeat Weekly
-            </label>
-            <select
-              value={repeatWeeks}
-              onChange={(e) => setRepeatWeeks(Number(e.target.value))}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold"
-            >
-              <option value={1}>Single Lesson (1 week)</option>
-              <option value={2}>2 Weekly Lessons</option>
-              <option value={4}>4 Weekly Lessons</option>
-            </select>
-          </div>
-        </div>
-
-        <div>
-          <label className="block text-xs font-bold text-slate-700 uppercase mb-2">
-            Available Start Times on {formatReadableDate(selectedDate)}
-          </label>
-          {availableSlots.length === 0 ? (
-            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
-              No open slots available on this date (instructor working or fully
-              booked). Please choose another day.
-            </div>
-          ) : (
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-              {availableSlots.map((slot) => (
-                <button
-                  key={slot.startTime}
-                  type="button"
-                  onClick={() => setSelectedTime(slot.startTime)}
-                  className={`py-2.5 px-3 rounded-xl text-xs font-extrabold border transition ${
-                    selectedTime === slot.startTime
-                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                      : 'bg-white text-slate-800 border-slate-300 hover:border-blue-400'
-                  }`}
-                >
-                  {slot.startTime}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              Pick-Up Address
-            </label>
-            <select
-              value={pickupChoice}
-              onChange={(e) => setPickupChoice(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-            >
-              {currentUser.pickupAddress && (
-                <option value={currentUser.pickupAddress}>
-                  Home: {currentUser.pickupAddress}
-                </option>
-              )}
-              {(currentUser.savedLocations || []).map((loc, idx) => (
-                <option key={idx} value={`${loc.address}, ${loc.postcode}`}>
-                  {loc.label}: {loc.address} ({loc.postcode})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              Notes for Instructor (Optional)
-            </label>
-            <input
-              type="text"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="e.g. Practise roundabouts or bay parking"
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm"
-            />
-          </div>
-        </div>
-
-        <div className="space-y-2.5 pt-2 border-t border-slate-100">
-          <label className="block text-xs font-bold text-slate-700 uppercase">
-            Payment Method
-          </label>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <button
-              type="button"
-              onClick={() => setPaymentChoice('stripe_online')}
-              className={`p-3.5 rounded-xl border-2 text-left transition ${
-                paymentChoice === 'stripe_online'
-                  ? 'border-blue-600 bg-blue-50/60'
-                  : 'border-slate-200 bg-white hover:border-slate-300'
-              }`}
-            >
-              <p className="text-sm font-extrabold text-slate-900">
-                Pay Online Now (£{totalAmount.toFixed(2)})
-              </p>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Card, Apple Pay, or Google Pay via Stripe
-              </p>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setPaymentChoice('cash')}
-              className={`p-3.5 rounded-xl border-2 text-left transition ${
-                paymentChoice === 'cash'
-                  ? 'border-blue-600 bg-blue-50/60'
-                  : 'border-slate-200 bg-white hover:border-slate-300'
-              }`}
-            >
-              <p className="text-sm font-extrabold text-slate-900">
-                Pay Cash on Lesson (£{totalAmount.toFixed(2)})
-              </p>
-              <p className="text-xs text-slate-600 mt-0.5">
-                If cancelled &lt;48hrs before start, fee is due at start of next lesson
-              </p>
-            </button>
-          </div>
-
-          {hasEnoughBlockCredit && (
-            <button
-              type="button"
-              onClick={() => setPaymentChoice('block_credit')}
-              className={`w-full p-3 rounded-xl border-2 text-left text-xs font-bold transition ${
-                paymentChoice === 'block_credit'
-                  ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
-                  : 'border-slate-200 bg-white text-slate-700'
-              }`}
-            >
-              Use Prepaid 10-Hour Block Credit ({currentUser.blockHoursRemaining}{' '}
-              hrs available)
-            </button>
-          )}
-        </div>
-
-        <button
-          type="submit"
-          disabled={!selectedTime || submitting}
-          className={`w-full py-3.5 rounded-xl font-extrabold text-white text-sm shadow transition ${
-            !selectedTime || submitting
-              ? 'bg-slate-300 cursor-not-allowed'
-              : 'bg-blue-600 hover:bg-blue-700'
-          }`}
-        >
-          {submitting
-            ? 'Booking Lesson...'
-            : paymentChoice === 'stripe_online'
-            ? `Continue to Online Payment (£${totalAmount.toFixed(2)}) →`
-            : `Confirm Lesson Booking (£${totalAmount.toFixed(2)} Cash)`}
-        </button>
-      </form>
-    </div>
-  );
-}
-
-// ============================================================================
-// PUPIL VIEW 2: LESSON DIARY, 48-HR CANCELLATION & COSTS
-// ============================================================================
-function PupilLessonDiaryAndCostsView({
-  currentUser,
-  lessons,
-  onCancelLesson,
-}) {
-  const myLessons = useMemo(
-    () =>
-      lessons
-        .filter((l) => l.pupilId === currentUser.id)
-        .sort((a, b) =>
-          `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`)
-        ),
-    [lessons, currentUser.id]
-  );
-
-  const lateFeesOwed = myLessons.filter(
-    (l) => l.lateCancellationFeeOwed && !l.paid
-  );
-  const lateFeeTotal = lateFeesOwed.reduce(
-    (sum, l) => sum + Number(l.price || 0),
-    0
-  );
-
-  return (
-    <div className="space-y-6">
-      {lateFeesOwed.length > 0 && (
-        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-xs sm:text-sm text-amber-950">
-          <strong>Outstanding 48-Hour Late Cancellation Balance:</strong> £
-          {lateFeeTotal.toFixed(2)} owed from {lateFeesOwed.length} late-cancelled
-          cash lesson(s). As per Terms & Conditions, this will be collected at
-          the start of your next lesson alongside that lesson&apos;s fee.
-        </div>
-      )}
-
-      <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-        <h2 className="text-lg font-extrabold text-slate-900">
-          My Booked & Past Lessons
-        </h2>
-
-        {myLessons.length === 0 ? (
-          <p className="text-sm text-slate-500 py-6 text-center">
-            You haven&apos;t booked any lessons yet.
-          </p>
-        ) : (
-          <div className="divide-y divide-slate-100">
-            {myLessons.map((l) => {
-              const isUpcoming = l.status !== 'cancelled';
-              const hrsLeft = hoursUntilLesson(l.date, l.startTime);
-              return (
-                <div
-                  key={l.id}
-                  className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-extrabold text-sm text-slate-900">
-                        {formatReadableDate(l.date)} • {l.startTime}–{l.endTime}
-                      </span>
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
-                          l.status === 'cancelled'
-                            ? 'bg-red-100 text-red-700'
-                            : l.paid
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-amber-100 text-amber-800'
-                        }`}
-                      >
-                        {l.paymentStatus ||
-                          (l.paid ? 'Paid' : `£${l.price} Cash Due`)}
-                      </span>
-                    </div>
-                    {l.pickupAddress && (
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Pick-up: {l.pickupAddress}
-                      </p>
-                    )}
-                  </div>
-
-                  {isUpcoming && hrsLeft > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => onCancelLesson(l)}
-                      className="px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold self-start sm:self-center"
-                    >
-                      {hrsLeft < 48
-                        ? 'Cancel (<48h — Fee Applies)'
-                        : 'Cancel Lesson'}
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
         )}
       </div>
     </div>
