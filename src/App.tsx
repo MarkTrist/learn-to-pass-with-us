@@ -849,7 +849,7 @@ export default function App() {
       return;
     }
 
-    let resolvedUrl = cleanInput;
+    let resolvedUrl = cleanInput.replace(/^webcal:\/\//i, 'https://');
     if (!resolvedUrl.startsWith('http') && resolvedUrl.includes('@')) {
       resolvedUrl = `https://calendar.google.com/calendar/ical/${encodeURIComponent(
         resolvedUrl
@@ -886,7 +886,7 @@ export default function App() {
 
       if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
         throw new Error(
-          'Could not read calendar feed. Ensure you are using your Google Calendar Secret iCal (.ics) URL.'
+          'Could not read calendar feed. If using Google Calendar, paste your "Secret address in iCal format" (.ics) or a direct Connecteam https:// .ics link.'
         );
       }
 
@@ -900,12 +900,20 @@ export default function App() {
             )
           )
         );
+        await setDoc(
+          doc(db, 'settings', 'schoolConfig'),
+          { rotaUrl: resolvedUrl },
+          { merge: true }
+        );
       } else {
         setRotaEvents(parsed);
+        setSchoolSettings((prev) => ({ ...prev, rotaUrl: resolvedUrl }));
       }
 
       if (!silent) {
-        showToast(`Synced ${parsed.length} shift(s) from Connecteam / Calendar!`);
+        showToast(
+          `Synced ${parsed.length} shift(s) from Connecteam / Calendar and saved link!`
+        );
       }
     } catch (err) {
       console.warn('Rota sync error:', err);
@@ -4166,16 +4174,38 @@ function InstructorSettingsView({
           </div>
 
           <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-              Google Calendar / Connecteam .ics URL
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-bold text-slate-700 uppercase">
+                Connecteam / Google Calendar .ics URL (or Calendar ID)
+              </label>
+              <button
+                type="button"
+                onClick={() =>
+                  setRotaUrl(
+                    `https://calendar.google.com/calendar/ical/${encodeURIComponent(
+                      DEFAULT_ROTA_CALENDAR_ID
+                    )}/public/basic.ics`
+                  )
+                }
+                className="text-[11px] font-bold text-indigo-600 hover:underline"
+              >
+                Use Default Connecteam Calendar
+              </button>
+            </div>
             <input
               type="text"
               value={rotaUrl}
               onChange={(e) => setRotaUrl(e.target.value)}
-              placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+              placeholder="Paste Connecteam webcal:// / https:// .ics link or Google Secret iCal URL"
               className="w-full px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-mono"
             />
+            <p className="text-[11px] text-slate-500 mt-1.5">
+              Tip: In Connecteam, copy your Schedule Calendar Sync link (
+              <code>webcal://...</code> or <code>https://...</code>), or in
+              Google Calendar go to{' '}
+              <strong>Settings & sharing → Secret address in iCal format</strong>{' '}
+              and click <strong>Sync Rota URL Now</strong>.
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
